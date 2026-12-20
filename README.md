@@ -1,0 +1,91 @@
+# Hide Folders (`hidefolders.koplugin`)
+
+A **KOReader** plugin that hides specific folders by encrypting and hashing (SHA-256) their contents and renaming both folders and files to **UUIDv4** (with no file extensions) so they cannot be opened directly from file browsers or other apps.
+
+## Features
+
+- **Hide directly from File Manager**: Long-press a folder → select **Hide folder**.
+- **Hide from main menu**: **Tools → Hide Folders → Hide a folder...** to pick a folder via `PathChooser`.
+- **Encryption & UUIDv4 renaming**:
+  - Each hidden folder is stored in the vault under a UUIDv4 directory name (e.g., `3f2504e0-4f89-41d3-9a0c-0305e82c3301`).
+  - Every file inside is renamed to a **UUIDv4 with no extension** and encrypted with a SHA-256-based stream cipher using a dedicated 32-byte key and a random 16-byte nonce per file.
+  - Computes a **SHA-256** digest for each file to verify integrity upon restore.
+  - Metadata (original name, original path, subfolder structure, file list, SHA-256 digests) is stored in an encrypted and MAC-authenticated `manifest.bin`.
+  - Protects `/`, KOReader's `DataDir`, and the vault directory itself (plus their ancestors) from being hidden accidentally.
+  - Automatically rolls back on error — the original folder is deleted only after encryption and manifest writing succeed.
+- **Hidden Folders manager**: **Tools → Hide Folders → View hidden folders**
+  - Lists hidden folders with name, file count, total size, hidden timestamp, original path, and vault UUID.
+  - **Restore folder**: Decrypts, verifies SHA-256 digests, and restores to the original path. If the original path already exists, prompts to restore to `<name>_restored_<YYYYMMDD_HHMMSS>` instead.
+  - **Delete permanently**: Permanently removes the hidden folder from the vault (with confirmation dialog).
+- **Optional PIN lock**: **Tools → Hide Folders → PIN lock** to set, change, or remove a PIN protecting the hidden folders view (stored as a salted hash with 2,000 SHA-256 rounds).
+- **Dispatcher action**: Assign **Hide Folders: view hidden folders** to gestures, profiles, or hotkeys in KOReader settings.
+
+## Repository Structure
+
+```text
+hidefolders.koplugin/
+├── src/                      # Self-contained plugin code for deploy / CI-CD
+│   ├── _meta.lua
+│   ├── main.lua
+│   ├── hidefolders_crypto.lua
+│   └── hidefolders_vault.lua
+├── tests/                    # Automated test & static check suite
+│   ├── mocks.lua
+│   ├── run_tests.lua
+│   ├── test_crypto.lua
+│   └── test_vault.lua
+└── README.md
+```
+
+## Installation
+
+1. Copy the **contents of `src/`** into `koreader/plugins/hidefolders.koplugin/` (for CI/CD packaging, bundle only the files inside `src/` into a `hidefolders.koplugin/` folder):
+   - **Kindle**: `koreader/plugins/hidefolders.koplugin/`
+   - **Kobo**: `.adds/koreader/plugins/hidefolders.koplugin/`
+   - **Android**: `/sdcard/koreader/plugins/hidefolders.koplugin/`
+   - **Linux / Desktop**: `~/.config/koreader/plugins/hidefolders.koplugin/`
+2. Ensure the installed folder is not nested an extra level deep:
+   ```text
+   plugins/hidefolders.koplugin/
+   ├── _meta.lua
+   ├── main.lua
+   ├── hidefolders_crypto.lua
+   └── hidefolders_vault.lua
+   ```
+3. Restart KOReader. The plugin will appear under **Tools → Plugin management → Hide Folders**.
+
+## Running Tests
+
+Requires `lua` (Lua 5.4+ or compatible LuaJIT). From the repository root, run:
+
+```sh
+lua tests/run_tests.lua
+```
+
+## Usage
+
+### Hide a folder
+- **Quick method**: In KOReader's File Manager, long-press the target folder → select **Hide folder** → confirm **Hide**.
+- **Menu method**: Go to **Tools → Hide Folders → Hide a folder...** → choose a folder → confirm **Hide**.
+
+### View, restore, or delete hidden folders
+1. Go to **Tools → Hide Folders → View hidden folders** (enter your PIN if enabled).
+2. Tap a hidden folder to choose an action:
+   - **Restore folder**: Restore to the original path with SHA-256 integrity verification.
+   - **Delete permanently**: Permanently delete the hidden folder from the device.
+
+## Storage & Security
+
+- Default vault location: `<KOReader DataDir>/.hidefolders_vault/`
+  - `.key`: Randomly generated 32-byte master key.
+  - `<folder-uuid4>/manifest.bin`: Encrypted, MAC-authenticated metadata.
+  - `<folder-uuid4>/blobs/<file-uuid4>`: Encrypted file blobs without original names or extensions.
+- PIN settings (if enabled): `<KOReader SettingsDir>/hidefolders.lua`.
+
+## Important Notes
+
+- **Do NOT delete or lose `.hidefolders_vault/.key`.** Without `.key`, vault contents **cannot be decrypted or restored**.
+- When backing up or migrating devices, back up the **entire** `.hidefolders_vault/` directory (including the hidden `.key` file).
+- Symbolic links (symlinks) are skipped while hiding folders to prevent infinite loops; any skipped count is reported when done.
+- Make sure you have free storage at least equal to the folder size before hiding (the original folder is removed only after encryption completes safely).
+- This plugin is designed for local privacy on e-readers (hiding content and preventing direct access). It does not replace full-disk encryption if an attacker has access to both the vault and `.key`.
