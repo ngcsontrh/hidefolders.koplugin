@@ -7,11 +7,13 @@ local InfoMessage = require("ui/widget/infomessage")
 local InputDialog = require("ui/widget/inputdialog")
 local LuaSettings = require("luasettings")
 local Menu = require("ui/widget/menu")
+local NetworkMgr = require("ui/network/manager")
 local PathChooser = require("ui/widget/pathchooser")
 local UIManager = require("ui/uimanager")
 local Vault = require("hidefolders_vault")
 local WidgetContainer = require("ui/widget/container/widgetcontainer")
 local crypto = require("hidefolders_crypto")
+local Updater = require("hidefolders_updater")
 local ffiUtil = require("ffi/util")
 local lfs = require("libs/libkoreader-lfs")
 local logger = require("logger")
@@ -49,6 +51,13 @@ local function formatTimestamp(ts)
     return os.date("%Y-%m-%d %H:%M", ts)
 end
 
+local function trim(value)
+    if type(value) ~= "string" then
+        return ""
+    end
+    return value:gsub("^%s+", ""):gsub("%s+$", "")
+end
+
 local HideFolders = WidgetContainer:extend{
     name = "hidefolders",
     is_doc_only = false,
@@ -76,6 +85,11 @@ function HideFolders:init()
     self.vault = Vault:new()
     self.hidden_menu = nil
     self.active_job = nil
+    self.plugin_path = self:getPluginPath()
+    self.update_checking = false
+    self.auto_update_check = function()
+        self:checkForUpdate(true)
+    end
 
     self:onDispatcherRegisterActions()
 
@@ -101,6 +115,10 @@ function HideFolders:init()
             }
         end)
     end
+
+    if self.settings:readSetting("check_updates_on_start") == true then
+        UIManager:scheduleIn(5, self.auto_update_check)
+    end
 end
 
 function HideFolders:onFlushSettings()
@@ -110,6 +128,9 @@ function HideFolders:onFlushSettings()
 end
 
 function HideFolders:onCloseWidget()
+    if self.auto_update_check then
+        UIManager:unschedule(self.auto_update_check)
+    end
     if self.active_job_stop then
         self.active_job_stop()
     end
@@ -139,6 +160,139 @@ function HideFolders:clearPin()
     self.settings:delSetting("pin_salt")
     self.settings:delSetting("pin_hash")
     self.settings:flush()
+end
+
+function HideFolders:getPluginPath()
+    if type(self.path) == "string" and self.path ~= "" then
+        return self.path
+    end
+    local source = debug.getinfo(1, "S").source
+    if type(source) == "string" then
+        local main_path = source:gsub("^@", "")
+        local plugin_path = main_path:match("^(.*[/\\])[^/\\]+$")
+        if plugin_path then
+            return plugin_path:gsub("[/\\]$", "")
+        end
+    end
+    local DataStorage = require("datastorage")
+    local candidates = {
+        DataStorage:getDataDir() .. "/plugins/hidefolders.koplugin",
+        "plugins/hidefolders.koplugin",
+    }
+    local extra = G_reader_settings:readSetting("extra_plugin_paths")
+    if type(extra) == "string" then
+        extra = { extra }
+    elseif type(extra) ~= "table" then
+        extra = {}
+    end
+    for i = #extra, 1, -1 do
+        candidates[#candidates + 1] = extra[i] .. "/hidefolders.koplugin"
+    end
+    for __, path in ipairs(candidates) do
+        if lfs.attributes(path, "mode") == "directory" then
+            return path
+        end
+    end
+    return DataStorage:getDataDir() .. "/plugins/hidefolders.koplugin"
+end
+
+function HideFolders:toggleAutoUpdateCheck()
+    local enabled = self.settings:readSetting("check_updates_on_start") == true
+    self.settings:saveSetting("check_updates_on_start", not enabled)
+    self.settings:flush()
+    showInfo(enabled and _("Automatic update checks disabled.") or _("Automatic update checks enabled."), 2)
+end
+
+function HideFolders:checkForUpdate(is_background)
+    if self.update_checking then
+        if not is_background then
+            showInfo(_("An update check is already running."), 2)
+        end
+        return
+    end
+    self.update_checking = true
+    local progress
+    if not is_background then
+        progress = InfoMessage:new{
+            text = _("Checking for Hide Folders updates…"),
+            dismissable = false,
+        }
+        UIManager:show(progress)
+        UIManager:forceRePaint()
+    end
+    NetworkMgr:runWhenOnline(function()
+        local release, err = Updater.checkLatest()
+        self.update_checking = false
+        if progress then
+            UIManager:close(progress)
+        end
+        if not release then
+            if not is_background then
+                showInfo(T(_("Could not check for updates:\n%1"), tostring(err)), 4)
+            end
+            return
+        end
+
+        local current = Updater.readInstalledVersion(self.plugin_path) or "1.1.0"
+        local comparison = Updater.compareVersions(current, release.tag)
+        if comparison == nil then
+            if not is_background then
+                showInfo(T(_("Could not compare versions:\nCurrent: %1\nLatest: %2"), current, release.tag), 4)
+            end
+            return
+        end
+        if comparison >= 0 then
+            if not is_background then
+                showInfo(T(_("Hide Folders is up to date.\nCurrent version: %1"), current), 3)
+            end
+            return
+        end
+
+        local notes = trim(release.body)
+        local text = T(
+            _("A new Hide Folders version is available:\nCurrent: %1\nLatest: %2"),
+            current,
+            release.tag
+        )
+        if notes ~= "" then
+            text = text .. "\n\n" .. notes
+        end
+        UIManager:show(ConfirmBox:new{
+            text = text,
+            ok_text = _("Update"),
+            ok_callback = function()
+                self:updatePlugin(release)
+            end,
+        })
+    end)
+end
+
+function HideFolders:updatePlugin(release)
+    if self.update_checking then
+        showInfo(_("Another update operation is running."), 2)
+        return
+    end
+    self.update_checking = true
+    NetworkMgr:runWhenOnline(function()
+        local progress = InfoMessage:new{
+            text = T(_("Downloading and installing Hide Folders %1…"), release.tag),
+            dismissable = false,
+        }
+        UIManager:show(progress)
+        UIManager:forceRePaint()
+
+        local ok, err = Updater.downloadAndInstall(self.plugin_path, release)
+        UIManager:close(progress)
+        self.update_checking = false
+        if not ok then
+            showInfo(T(_("Could not update Hide Folders:\n%1"), tostring(err)), 5)
+            return
+        end
+        UIManager:askForRestart(T(
+            _("Hide Folders %1 has been updated.\n\nKOReader needs to restart to use the new version."),
+            release.tag
+        ))
+    end)
 end
 
 function HideFolders:verifyPin(pin)
@@ -275,6 +429,21 @@ function HideFolders:addToMainMenu(menu_items)
                 text = _("PIN lock"),
                 sub_item_table_func = function()
                     return self:buildPinSubMenu()
+                end,
+            },
+            {
+                text = _("Check for update"),
+                callback = function()
+                    self:checkForUpdate(false)
+                end,
+            },
+            {
+                text = _("Automatic update check"),
+                checked_func = function()
+                    return self.settings:readSetting("check_updates_on_start") == true
+                end,
+                callback = function()
+                    self:toggleAutoUpdateCheck()
                 end,
             },
         },

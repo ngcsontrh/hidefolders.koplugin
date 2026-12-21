@@ -20,6 +20,7 @@ A **KOReader** plugin that hides specific folders by scrambling their contents a
   - **Delete permanently**: Permanently removes the hidden folder from the vault (with confirmation dialog).
 - **Optional PIN lock**: **Tools → Hide Folders → PIN lock** to set, change, or remove a PIN protecting the hidden folders view (stored as a salted hash with 2,000 SHA-256 rounds).
 - **Dispatcher action**: Assign **Hide Folders: view hidden folders** to gestures, profiles, or hotkeys in KOReader settings.
+- **Version updates**: Use **Tools → Hide Folders → Check for update** to check the latest GitHub release and install it with confirmation. Automatic update checks can be enabled under **Automatic update check** (disabled by default). KOReader is asked to restart after a successful update.
 
 ## Repository Structure
 

@@ -29,6 +29,7 @@ local src_files = {
     "src/main.lua",
     "src/hidefolders_crypto.lua",
     "src/hidefolders_vault.lua",
+    "src/hidefolders_updater.lua",
 }
 for _, file in ipairs(src_files) do
     runSuite("syntax " .. file, function()
@@ -47,6 +48,15 @@ runSuite("src/_meta.lua conventions", function()
     assert(m:match("%f[%w_]description%s*="), "missing description")
     assert(not m:match("%f[%w_.]name%s*="), "deprecated 'name' field in _meta.lua")
     print("  [PASS] src/_meta.lua conventions")
+    return 1
+end)
+
+runSuite("src/.luacheckrc conventions", function()
+    local config = readAll("src/.luacheckrc")
+    assert(config:match('std%s*=%s*"luajit"'), "missing LuaJIT standard")
+    assert(config:match("G_reader_settings"), "missing G_reader_settings global")
+    assert(config:match("G_defaults"), "missing G_defaults global")
+    print("  [PASS] src/.luacheckrc conventions")
     return 1
 end)
 
@@ -108,6 +118,8 @@ print("\n=== Unit & integration tests ===")
 local test_files = {
     "tests/test_crypto.lua",
     "tests/test_vault.lua",
+    "tests/test_updater.lua",
+    "tests/test_updater_integration.lua",
 }
 for _, file in ipairs(test_files) do
     runSuite(file, function()
