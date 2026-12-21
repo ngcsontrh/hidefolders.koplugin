@@ -1,6 +1,6 @@
 # Hide Folders (`hidefolders.koplugin`)
 
-A **KOReader** plugin that hides specific folders by encrypting and hashing (SHA-256) their contents and renaming both folders and files to **UUIDv4** (with no file extensions) so they cannot be opened directly from file browsers or other apps.
+A **KOReader** plugin that hides specific folders by scrambling their contents and renaming both folders and files to **UUIDv4** (with no file extensions) so they cannot be opened directly from file browsers or other apps.
 
 ## Features
 
@@ -8,14 +8,15 @@ A **KOReader** plugin that hides specific folders by encrypting and hashing (SHA
 - **Hide from main menu**: **Tools → Hide Folders → Hide a folder...** to pick a folder via `PathChooser`.
 - **Encryption & UUIDv4 renaming**:
   - Each hidden folder is stored in the vault under a UUIDv4 directory name (e.g., `3f2504e0-4f89-41d3-9a0c-0305e82c3301`).
-  - Every file inside is renamed to a **UUIDv4 with no extension** and encrypted with a SHA-256-based stream cipher using a dedicated 32-byte key and a random 16-byte nonce per file.
-  - Computes a **SHA-256** digest for each file to verify integrity upon restore.
-  - Metadata (original name, original path, subfolder structure, file list, SHA-256 digests) is stored in an encrypted and MAC-authenticated `manifest.bin`.
+  - Every file inside is renamed to a **UUIDv4 with no extension** and scrambled with a fast XOR keystream (xorshift128 seeded from SHA-256 of a dedicated 32-byte key + a random 16-byte nonce per file). Uses LuaJIT FFI, so it is fast on e-reader CPUs. This is obfuscation against casual access, not strong cryptography.
+  - Computes a 32-bit checksum for each file to detect corruption upon restore.
+  - Metadata (original name, original path, subfolder structure, file list, checksums) is stored in a scrambled, checksummed `manifest.bin`.
+  - Runs in the background in small steps with a progress message (files, %, size). **Tap the message to cancel**; cancelling leaves the original folder untouched.
   - Protects `/`, KOReader's `DataDir`, and the vault directory itself (plus their ancestors) from being hidden accidentally.
   - Automatically rolls back on error — the original folder is deleted only after encryption and manifest writing succeed.
 - **Hidden Folders manager**: **Tools → Hide Folders → View hidden folders**
   - Lists hidden folders with name, file count, total size, hidden timestamp, original path, and vault UUID.
-  - **Restore folder**: Decrypts, verifies SHA-256 digests, and restores to the original path. If the original path already exists, prompts to restore to `<name>_restored_<YYYYMMDD_HHMMSS>` instead.
+  - **Restore folder**: Decrypts, verifies checksums, and restores to the original path (with progress and tap-to-cancel). If the original path already exists, prompts to restore to `<name>_restored_<YYYYMMDD_HHMMSS>` instead.
   - **Delete permanently**: Permanently removes the hidden folder from the vault (with confirmation dialog).
 - **Optional PIN lock**: **Tools → Hide Folders → PIN lock** to set, change, or remove a PIN protecting the hidden folders view (stored as a salted hash with 2,000 SHA-256 rounds).
 - **Dispatcher action**: Assign **Hide Folders: view hidden folders** to gestures, profiles, or hotkeys in KOReader settings.
@@ -71,14 +72,14 @@ lua tests/run_tests.lua
 ### View, restore, or delete hidden folders
 1. Go to **Tools → Hide Folders → View hidden folders** (enter your PIN if enabled).
 2. Tap a hidden folder to choose an action:
-   - **Restore folder**: Restore to the original path with SHA-256 integrity verification.
+   - **Restore folder**: Restore to the original path with checksum verification.
    - **Delete permanently**: Permanently delete the hidden folder from the device.
 
 ## Storage & Security
 
 - Default vault location: `<KOReader DataDir>/.hidefolders_vault/`
   - `.key`: Randomly generated 32-byte master key.
-  - `<folder-uuid4>/manifest.bin`: Encrypted, MAC-authenticated metadata.
+  - `<folder-uuid4>/manifest.bin`: Scrambled, checksummed metadata.
   - `<folder-uuid4>/blobs/<file-uuid4>`: Encrypted file blobs without original names or extensions.
 - PIN settings (if enabled): `<KOReader SettingsDir>/hidefolders.lua`.
 

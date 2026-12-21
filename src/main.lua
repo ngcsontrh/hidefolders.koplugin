@@ -1,9 +1,3 @@
---[[--
-Hide Folders plugin for KOReader.
-
-@module koplugin.HideFolders
---]]--
-
 local ButtonDialog = require("ui/widget/buttondialog")
 local ConfirmBox = require("ui/widget/confirmbox")
 local DataStorage = require("datastorage")
@@ -20,10 +14,19 @@ local WidgetContainer = require("ui/widget/container/widgetcontainer")
 local crypto = require("hidefolders_crypto")
 local ffiUtil = require("ffi/util")
 local lfs = require("libs/libkoreader-lfs")
+local logger = require("logger")
 local _ = require("gettext")
 
 local T = ffiUtil.template
 local Screen = Device.screen
+
+local STEP_BUDGET = 0.3
+local STEP_DELAY = 0.05
+local PROGRESS_INTERVAL = 2
+
+local function showInfo(text, timeout)
+    UIManager:show(InfoMessage:new{ text = text, timeout = timeout })
+end
 
 local function formatSize(bytes)
     bytes = tonumber(bytes) or 0
@@ -72,6 +75,7 @@ function HideFolders:init()
     self.settings = LuaSettings:open(self.settings_path)
     self.vault = Vault:new()
     self.hidden_menu = nil
+    self.active_job = nil
 
     self:onDispatcherRegisterActions()
 
@@ -81,10 +85,7 @@ function HideFolders:init()
 
     if self.ui and type(self.ui.addFileDialogButtons) == "function" then
         self.ui:addFileDialogButtons("hidefolders_hide", function(file, is_file)
-            if is_file then
-                return nil
-            end
-            if not file or self.vault:isProtectedPath(file) then
+            if is_file or not file or self.vault:isProtectedPath(file) then
                 return nil
             end
             return {
@@ -109,6 +110,9 @@ function HideFolders:onFlushSettings()
 end
 
 function HideFolders:onCloseWidget()
+    if self.active_job_stop then
+        self.active_job_stop()
+    end
     if self.hidden_menu then
         UIManager:close(self.hidden_menu)
         self.hidden_menu = nil
@@ -126,9 +130,8 @@ end
 
 function HideFolders:setPin(pin)
     local salt_hex = crypto.binToHex(crypto.randomBytes(16))
-    local hash_hex = crypto.hashPin(pin, salt_hex)
     self.settings:saveSetting("pin_salt", salt_hex)
-    self.settings:saveSetting("pin_hash", hash_hex)
+    self.settings:saveSetting("pin_hash", crypto.hashPin(pin, salt_hex))
     self.settings:flush()
 end
 
@@ -139,17 +142,19 @@ function HideFolders:clearPin()
 end
 
 function HideFolders:verifyPin(pin)
-    local salt_hex = self.settings:readSetting("pin_salt")
-    local hash_hex = self.settings:readSetting("pin_hash")
-    return crypto.verifyPin(pin, salt_hex, hash_hex)
+    return crypto.verifyPin(
+        pin,
+        self.settings:readSetting("pin_salt"),
+        self.settings:readSetting("pin_hash")
+    )
 end
 
-function HideFolders:promptPinVerify(title, on_success)
+function HideFolders:promptPin(title, hint, ok_text, on_submit)
     local dialog
     dialog = InputDialog:new{
-        title = title or _("Enter PIN"),
+        title = title,
         input = "",
-        input_hint = _("PIN"),
+        input_hint = hint,
         text_type = "password",
         buttons = {
             {
@@ -161,18 +166,12 @@ function HideFolders:promptPinVerify(title, on_success)
                     end,
                 },
                 {
-                    text = _("OK"),
+                    text = ok_text,
                     is_enter_default = true,
                     callback = function()
                         local pin = dialog:getInputText()
                         UIManager:close(dialog)
-                        if self:verifyPin(pin) then
-                            on_success()
-                        else
-                            UIManager:show(InfoMessage:new{
-                                text = _("Incorrect PIN."),
-                            })
-                        end
+                        on_submit(pin)
                     end,
                 },
             },
@@ -180,6 +179,16 @@ function HideFolders:promptPinVerify(title, on_success)
     }
     UIManager:show(dialog)
     dialog:onShowKeyboard()
+end
+
+function HideFolders:promptPinVerify(title, on_success)
+    self:promptPin(title or _("Enter PIN"), _("PIN"), _("OK"), function(pin)
+        if self:verifyPin(pin) then
+            on_success()
+        else
+            showInfo(_("Incorrect PIN."))
+        end
+    end)
 end
 
 function HideFolders:withPinCheck(title, on_success)
@@ -191,82 +200,24 @@ function HideFolders:withPinCheck(title, on_success)
 end
 
 function HideFolders:promptSetPin()
-    local dialog
-    dialog = InputDialog:new{
-        title = _("Set new PIN"),
-        input = "",
-        input_hint = _("At least 4 characters"),
-        text_type = "password",
-        buttons = {
-            {
-                {
-                    text = _("Cancel"),
-                    id = "close",
-                    callback = function()
-                        UIManager:close(dialog)
-                    end,
-                },
-                {
-                    text = _("Next"),
-                    is_enter_default = true,
-                    callback = function()
-                        local pin = dialog:getInputText()
-                        UIManager:close(dialog)
-                        if not pin or #pin < 4 then
-                            UIManager:show(InfoMessage:new{
-                                text = _("PIN must be at least 4 characters."),
-                            })
-                            return
-                        end
-                        self:promptConfirmNewPin(pin)
-                    end,
-                },
-            },
-        },
-    }
-    UIManager:show(dialog)
-    dialog:onShowKeyboard()
+    self:promptPin(_("Set new PIN"), _("At least 4 characters"), _("Next"), function(pin)
+        if not pin or #pin < 4 then
+            showInfo(_("PIN must be at least 4 characters."))
+            return
+        end
+        self:promptConfirmNewPin(pin)
+    end)
 end
 
 function HideFolders:promptConfirmNewPin(first_pin)
-    local dialog
-    dialog = InputDialog:new{
-        title = _("Confirm new PIN"),
-        input = "",
-        input_hint = _("Re-enter PIN"),
-        text_type = "password",
-        buttons = {
-            {
-                {
-                    text = _("Cancel"),
-                    id = "close",
-                    callback = function()
-                        UIManager:close(dialog)
-                    end,
-                },
-                {
-                    text = _("Save"),
-                    is_enter_default = true,
-                    callback = function()
-                        local pin = dialog:getInputText()
-                        UIManager:close(dialog)
-                        if pin ~= first_pin then
-                            UIManager:show(InfoMessage:new{
-                                text = _("PINs do not match."),
-                            })
-                            return
-                        end
-                        self:setPin(pin)
-                        UIManager:show(InfoMessage:new{
-                            text = _("PIN lock saved."),
-                        })
-                    end,
-                },
-            },
-        },
-    }
-    UIManager:show(dialog)
-    dialog:onShowKeyboard()
+    self:promptPin(_("Confirm new PIN"), _("Re-enter PIN"), _("Save"), function(pin)
+        if pin ~= first_pin then
+            showInfo(_("PINs do not match."))
+            return
+        end
+        self:setPin(pin)
+        showInfo(_("PIN lock saved."))
+    end)
 end
 
 function HideFolders:buildPinSubMenu()
@@ -285,9 +236,7 @@ function HideFolders:buildPinSubMenu()
                 callback = function()
                     self:promptPinVerify(_("Enter current PIN"), function()
                         self:clearPin()
-                        UIManager:show(InfoMessage:new{
-                            text = _("PIN lock removed."),
-                        })
+                        showInfo(_("PIN lock removed."))
                     end)
                 end,
             },
@@ -363,7 +312,7 @@ end
 function HideFolders:openFolderPicker()
     local chooser = self:getFileChooser()
     local initial_path = (chooser and chooser.path) or DataStorage:getDataDir()
-    local path_chooser = PathChooser:new{
+    UIManager:show(PathChooser:new{
         title = _("Select folder to hide"),
         select_directory = true,
         select_file = false,
@@ -372,64 +321,198 @@ function HideFolders:openFolderPicker()
         onConfirm = function(path)
             self:confirmHideFolder(path)
         end,
-    }
-    UIManager:show(path_chooser)
+    })
 end
 
 function HideFolders:confirmHideFolder(folder_path)
     local norm = Vault.normalizePath(folder_path)
     if self.vault:isProtectedPath(norm) then
-        UIManager:show(InfoMessage:new{
-            text = _("This folder is protected and cannot be hidden."),
-        })
+        showInfo(_("This folder is protected and cannot be hidden."))
         return
     end
 
     local _parent, folder_name = Vault.splitParentAndName(norm)
     UIManager:show(ConfirmBox:new{
         text = T(
-            _("Hide folder \"%1\"?\n\nAll files inside will be encrypted, hashed (SHA-256), and renamed to UUIDv4 so they cannot be opened directly.\n\nPath: %2"),
+            _("Hide folder \"%1\"?\n\nAll files inside will be scrambled and renamed to UUIDv4 so they cannot be opened directly.\n\nPath: %2"),
             folder_name,
             norm
         ),
         ok_text = _("Hide"),
         ok_callback = function()
-            UIManager:show(InfoMessage:new{
-                text = T(_("Hiding \"%1\"..."), folder_name),
-                timeout = 1,
-            })
-            UIManager:nextTick(function()
-                local manifest, err = self.vault:hideFolder(norm)
-                self:refreshFileManager()
-                if not manifest then
-                    UIManager:show(InfoMessage:new{
-                        text = T(_("Failed to hide folder:\n%1"), tostring(err)),
-                    })
-                elseif err then
-                    UIManager:show(InfoMessage:new{
-                        text = T(
-                            _("Folder encrypted (%1 files, %2), with warning:\n%3"),
-                            manifest.file_count,
-                            formatSize(manifest.total_size),
-                            tostring(err)
-                        ),
-                    })
-                else
-                    local extra = ""
-                    if manifest.skipped_symlinks and manifest.skipped_symlinks > 0 then
-                        extra = T(_("\nSkipped symlinks: %1"), manifest.skipped_symlinks)
-                    end
-                    UIManager:show(InfoMessage:new{
-                        text = T(
-                            _("Hidden \"%1\".\nFiles: %2\nTotal size: %3%4"),
-                            manifest.name,
-                            manifest.file_count,
-                            formatSize(manifest.total_size),
-                            extra
-                        ),
-                    })
+            self:startHideJob(norm)
+        end,
+    })
+end
+
+function HideFolders:isBusy()
+    if self.active_job then
+        showInfo(_("Another hide/restore operation is still running."), 2)
+        return true
+    end
+    return false
+end
+
+local function progressText(job, action_text)
+    local pct = math.floor(job:fraction() * 100)
+    local size_line = ""
+    if job.bytes_total > 0 then
+        size_line = T("\n%1 / %2", formatSize(job.bytes_done), formatSize(job.bytes_total))
+    end
+    return T(
+        _("%1\nFiles: %2 / %3 (%4%)%5\n\nTap to cancel."),
+        action_text,
+        job.files_done,
+        #job.files,
+        pct,
+        size_line
+    )
+end
+
+function HideFolders:runJob(job, opts)
+    self.active_job = job
+    local state = { msg = nil, last_update = nil, paused = false, stopped = false }
+    local step_fn, showProgress
+
+    local function closeMsg()
+        if state.msg then
+            state.msg.dismiss_callback = nil
+            UIManager:close(state.msg)
+            state.msg = nil
+        end
+    end
+
+    local function stop()
+        state.stopped = true
+        closeMsg()
+        UIManager:unschedule(step_fn)
+        if self.active_job == job then
+            self.active_job = nil
+            self.active_job_stop = nil
+        end
+    end
+
+    self.active_job_stop = function()
+        job:cancel()
+        stop()
+    end
+
+    local function askStop()
+        state.msg = nil
+        state.paused = true
+        UIManager:show(ConfirmBox:new{
+            text = opts.stop_text,
+            ok_text = _("Stop"),
+            cancel_text = _("Continue"),
+            dismissable = false,
+            ok_callback = function()
+                job:cancel()
+                stop()
+                if opts.on_cancel then
+                    opts.on_cancel()
                 end
-            end)
+            end,
+            cancel_callback = function()
+                if state.stopped then
+                    return
+                end
+                state.paused = false
+                showProgress(true)
+                UIManager:scheduleIn(STEP_DELAY, step_fn)
+            end,
+        })
+    end
+
+    showProgress = function(force)
+        local now = os.time()
+        if not force and state.last_update and now - state.last_update < PROGRESS_INTERVAL then
+            return
+        end
+        state.last_update = now
+        local old = state.msg
+        local msg = InfoMessage:new{
+            text = progressText(job, opts.action_text),
+            dismiss_callback = askStop,
+        }
+        state.msg = msg
+        UIManager:show(msg)
+        if old then
+            old.dismiss_callback = nil
+            UIManager:close(old)
+        end
+    end
+
+    step_fn = function()
+        if state.stopped or state.paused then
+            return
+        end
+        local ok, done, err = pcall(job.step, job, STEP_BUDGET)
+        if not ok then
+            logger.err("hidefolders: job step crashed:", done)
+            err = tostring(done)
+            done = nil
+            pcall(job.cancel, job)
+        end
+        if done == nil then
+            stop()
+            opts.on_error(err)
+            return
+        end
+        if done then
+            stop()
+            opts.on_done(job)
+            return
+        end
+        showProgress(false)
+        UIManager:scheduleIn(STEP_DELAY, step_fn)
+    end
+
+    showProgress(true)
+    UIManager:scheduleIn(STEP_DELAY, step_fn)
+end
+
+function HideFolders:startHideJob(norm)
+    if self:isBusy() then
+        return
+    end
+    local job, start_err = self.vault:startHide(norm)
+    if not job then
+        showInfo(T(_("Failed to hide folder:\n%1"), tostring(start_err)))
+        return
+    end
+    self:runJob(job, {
+        action_text = T(_("Hiding \"%1\"..."), job.name),
+        stop_text = _("Stop hiding?\n\nThe folder will be left unchanged."),
+        on_cancel = function()
+            showInfo(_("Hiding cancelled. The folder was not changed."), 3)
+        end,
+        on_error = function(err)
+            self:refreshFileManager()
+            showInfo(T(_("Failed to hide folder:\n%1"), tostring(err)))
+        end,
+        on_done = function(done_job)
+            local manifest = done_job.result
+            self:refreshFileManager()
+            if done_job.warning then
+                showInfo(T(
+                    _("Folder encrypted (%1 files, %2), with warning:\n%3"),
+                    manifest.file_count,
+                    formatSize(manifest.total_size),
+                    tostring(done_job.warning)
+                ))
+                return
+            end
+            local extra = ""
+            if manifest.skipped_symlinks and manifest.skipped_symlinks > 0 then
+                extra = T(_("\nSkipped symlinks: %1"), manifest.skipped_symlinks)
+            end
+            showInfo(T(
+                _("Hidden \"%1\".\nFiles: %2\nTotal size: %3%4"),
+                manifest.name,
+                manifest.file_count,
+                formatSize(manifest.total_size),
+                extra
+            ))
         end,
     })
 end
@@ -442,14 +525,13 @@ function HideFolders:buildHiddenFolderItems()
 
     local items = {}
     for _i, entry in ipairs(folders) do
-        local info_line = T(
-            _("%1  (%2 files, %3)"),
-            entry.name or entry.id,
-            entry.file_count or 0,
-            formatSize(entry.total_size or 0)
-        )
         items[#items + 1] = {
-            text = info_line,
+            text = T(
+                _("%1  (%2 files, %3)"),
+                entry.name or entry.id,
+                entry.file_count or 0,
+                formatSize(entry.total_size or 0)
+            ),
             mandatory = formatTimestamp(entry.hidden_at),
             callback = function()
                 self:showFolderActionsDialog(entry)
@@ -465,33 +547,23 @@ function HideFolders:refreshHiddenFoldersMenu()
     end
     local items, list_err = self:buildHiddenFolderItems()
     if list_err then
-        UIManager:show(InfoMessage:new{
-            text = T(_("Error reading vault:\n%1"), tostring(list_err)),
-        })
+        showInfo(T(_("Error reading vault:\n%1"), tostring(list_err)))
         return
     end
-    local title = T(_("Hidden Folders (%1)"), #items)
-    self.hidden_menu:switchItemTable(title, items)
+    self.hidden_menu:switchItemTable(T(_("Hidden Folders (%1)"), #items), items)
     if #items == 0 then
-        UIManager:show(InfoMessage:new{
-            text = _("No hidden folders."),
-            timeout = 2,
-        })
+        showInfo(_("No hidden folders."), 2)
     end
 end
 
 function HideFolders:showHiddenFoldersMenu()
     local items, list_err = self:buildHiddenFolderItems()
     if list_err then
-        UIManager:show(InfoMessage:new{
-            text = T(_("Error reading vault:\n%1"), tostring(list_err)),
-        })
+        showInfo(T(_("Error reading vault:\n%1"), tostring(list_err)))
         return
     end
     if #items == 0 then
-        UIManager:show(InfoMessage:new{
-            text = _("No hidden folders."),
-        })
+        showInfo(_("No hidden folders."))
         return
     end
 
@@ -515,18 +587,16 @@ end
 
 function HideFolders:showFolderActionsDialog(entry)
     local dialog
-    local detail_text = T(
-        _("Folder: %1\nOriginal path: %2\nFiles: %3 (%4)\nHidden at: %5\nVault UUID: %6"),
-        entry.name or "",
-        entry.original_path or "",
-        entry.file_count or 0,
-        formatSize(entry.total_size or 0),
-        formatTimestamp(entry.hidden_at),
-        entry.id or ""
-    )
-
     dialog = ButtonDialog:new{
-        title = detail_text,
+        title = T(
+            _("Folder: %1\nOriginal path: %2\nFiles: %3 (%4)\nHidden at: %5\nVault UUID: %6"),
+            entry.name or "",
+            entry.original_path or "",
+            entry.file_count or 0,
+            formatSize(entry.total_size or 0),
+            formatTimestamp(entry.hidden_at),
+            entry.id or ""
+        ),
         buttons = {
             {
                 {
@@ -560,47 +630,57 @@ function HideFolders:showFolderActionsDialog(entry)
 end
 
 function HideFolders:performRestore(entry, target_override)
-    UIManager:nextTick(function()
-        local restored_path, err, conflict_path = self.vault:restoreFolder(entry.id, target_override)
-        if not restored_path then
-            if err == "TARGET_EXISTS" then
-                local suffix = os.date("%Y%m%d_%H%M%S")
-                local alt_path = (conflict_path or entry.original_path) .. "_restored_" .. suffix
-                UIManager:show(ConfirmBox:new{
-                    text = T(
-                        _("The original path already exists:\n%1\n\nRestore to a new folder instead?\n%2"),
-                        conflict_path or entry.original_path,
-                        alt_path
-                    ),
-                    ok_text = _("Restore here"),
-                    ok_callback = function()
-                        self:performRestore(entry, alt_path)
-                    end,
-                })
-            else
-                UIManager:show(InfoMessage:new{
-                    text = T(_("Failed to restore folder:\n%1"), tostring(err)),
-                })
-            end
-            return
+    if self:isBusy() then
+        return
+    end
+    local job, err, conflict_path = self.vault:startRestore(entry.id, target_override)
+    if not job then
+        if err == "TARGET_EXISTS" then
+            local alt_path = (conflict_path or entry.original_path) .. "_restored_" .. os.date("%Y%m%d_%H%M%S")
+            UIManager:show(ConfirmBox:new{
+                text = T(
+                    _("The original path already exists:\n%1\n\nRestore to a new folder instead?\n%2"),
+                    conflict_path or entry.original_path,
+                    alt_path
+                ),
+                ok_text = _("Restore here"),
+                ok_callback = function()
+                    self:performRestore(entry, alt_path)
+                end,
+            })
+        else
+            showInfo(T(_("Failed to restore folder:\n%1"), tostring(err)))
         end
+        return
+    end
 
-        self:refreshFileManager()
-        self:refreshHiddenFoldersMenu()
-        UIManager:show(InfoMessage:new{
-            text = T(
+    self:runJob(job, {
+        action_text = T(_("Restoring \"%1\"..."), entry.name or entry.id),
+        stop_text = _("Stop restoring?\n\nThe folder stays hidden; partially restored files are removed."),
+        on_cancel = function()
+            self:refreshFileManager()
+            showInfo(_("Restore cancelled. The folder is still hidden."), 3)
+        end,
+        on_error = function(run_err)
+            self:refreshFileManager()
+            showInfo(T(_("Failed to restore folder:\n%1"), tostring(run_err)))
+        end,
+        on_done = function(done_job)
+            self:refreshFileManager()
+            self:refreshHiddenFoldersMenu()
+            showInfo(T(
                 _("Restored \"%1\" to:\n%2"),
                 entry.name or entry.id,
-                restored_path
-            ),
-        })
-    end)
+                done_job.result
+            ))
+        end,
+    })
 end
 
 function HideFolders:confirmRestoreFolder(entry)
     UIManager:show(ConfirmBox:new{
         text = T(
-            _("Restore folder \"%1\" to:\n%2\n\nAll files will be decrypted and verified with SHA-256."),
+            _("Restore folder \"%1\" to:\n%2\n\nAll files will be decrypted and verified."),
             entry.name or entry.id,
             entry.original_path or ""
         ),
@@ -621,18 +701,16 @@ function HideFolders:confirmDeleteHiddenFolder(entry)
         ),
         ok_text = _("Delete"),
         ok_callback = function()
+            if self:isBusy() then
+                return
+            end
             local ok, err = self.vault:deleteHiddenFolder(entry.id)
             if not ok then
-                UIManager:show(InfoMessage:new{
-                    text = T(_("Failed to delete hidden folder:\n%1"), tostring(err)),
-                })
+                showInfo(T(_("Failed to delete hidden folder:\n%1"), tostring(err)))
                 return
             end
             self:refreshHiddenFoldersMenu()
-            UIManager:show(InfoMessage:new{
-                text = T(_("Deleted \"%1\" permanently."), entry.name or entry.id),
-                timeout = 2,
-            })
+            showInfo(T(_("Deleted \"%1\" permanently."), entry.name or entry.id), 2)
         end,
     })
 end

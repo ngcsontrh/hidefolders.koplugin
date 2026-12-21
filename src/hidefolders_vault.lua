@@ -23,27 +23,36 @@ local function readFileAll(path)
     return data
 end
 
-local function writeFileAll(path, data)
-    local f, err = io.open(path, "wb")
+local function writeFileAtomic(path, data)
+    local tmp = path .. ".tmp"
+    local f, err = io.open(tmp, "wb")
     if not f then
-        return nil, err
+        return false, err
     end
-    local ok, w_err = f:write(data)
-    if not ok then
+    local ok_w, w_err = f:write(data)
+    if not ok_w then
         f:close()
-        os.remove(path)
-        return nil, w_err
+        os.remove(tmp)
+        return false, w_err
     end
     local ok_c, c_err = f:close()
     if not ok_c then
-        os.remove(path)
-        return nil, c_err
+        os.remove(tmp)
+        return false, c_err
+    end
+    os.remove(path)
+    local ok_ren, ren_err = os.rename(tmp, path)
+    if not ok_ren then
+        os.remove(tmp)
+        return false, ren_err
     end
     return true
 end
 
 local function isValidFolderId(folder_id)
-    return type(folder_id) == "string" and folder_id:match("^[0-9a-f][0-9a-f%-]+[0-9a-f]$") ~= nil and not folder_id:find("..", 1, true)
+    return type(folder_id) == "string"
+        and folder_id:match("^[0-9a-f][0-9a-f%-]+[0-9a-f]$") ~= nil
+        and not folder_id:find("..", 1, true)
 end
 
 local function isSameOrDescendant(path, base)
@@ -61,8 +70,7 @@ function Vault.normalizePath(path)
     if type(path) ~= "string" then
         return ""
     end
-    local norm = path:gsub("\\", "/")
-    norm = norm:gsub("/+", "/")
+    local norm = path:gsub("\\", "/"):gsub("/+", "/")
     while #norm > 1 and norm:sub(-1) == "/" do
         norm = norm:sub(1, -2)
     end
@@ -83,9 +91,9 @@ end
 
 function Vault:new(vault_dir)
     local obj = setmetatable({}, self)
-    local default_dir = DataStorage:getDataDir() .. "/.hidefolders_vault"
-    obj.vault_dir = Vault.normalizePath(vault_dir or default_dir)
-    obj.data_dir = Vault.normalizePath(DataStorage:getDataDir())
+    local data_dir = DataStorage:getDataDir()
+    obj.vault_dir = Vault.normalizePath(vault_dir or (data_dir .. "/.hidefolders_vault"))
+    obj.data_dir = Vault.normalizePath(data_dir)
     obj.key_path = obj.vault_dir .. "/" .. KEY_FILENAME
     obj.key = nil
     obj:ensureInitialized()
@@ -106,26 +114,19 @@ function Vault:ensureInitialized()
     end
 
     local key_data = readFileAll(self.key_path)
-    if key_data and #key_data == 32 then
-        self.key = key_data
-        return true
-    end
-
-    if key_data and #key_data ~= 32 then
+    if key_data then
+        if #key_data == 32 then
+            self.key = key_data
+            return true
+        end
         logger.err("hidefolders: vault key file has invalid length:", #key_data)
         return false, "Vault key file is corrupted"
     end
 
     local new_key = crypto.randomBytes(32)
-    local tmp_key = self.key_path .. ".tmp"
-    local ok, err = writeFileAll(tmp_key, new_key)
+    local ok, err = writeFileAtomic(self.key_path, new_key)
     if not ok then
         return false, "Cannot create vault key: " .. tostring(err)
-    end
-    local ok_ren, ren_err = os.rename(tmp_key, self.key_path)
-    if not ok_ren then
-        os.remove(tmp_key)
-        return false, "Cannot finalize vault key: " .. tostring(ren_err)
     end
     self.key = new_key
     return true
@@ -136,11 +137,9 @@ function Vault:isProtectedPath(path)
     if norm == "" or norm == "/" then
         return true
     end
-    -- Cannot hide data dir or any ancestor of data dir
     if self.data_dir ~= "" and isSameOrDescendant(self.data_dir, norm) then
         return true
     end
-    -- Cannot hide vault dir, any ancestor of it, or anything inside it
     if isSameOrDescendant(self.vault_dir, norm) or isSameOrDescendant(norm, self.vault_dir) then
         return true
     end
@@ -157,8 +156,7 @@ local function purgeDirLua(dir_path)
     end
     for entry in lfs.dir(dir_path) do
         if entry ~= "." and entry ~= ".." then
-            local full = dir_path .. "/" .. entry
-            local ok, err = purgeDirLua(full)
+            local ok, err = purgeDirLua(dir_path .. "/" .. entry)
             if not ok then
                 return false, err
             end
@@ -193,17 +191,9 @@ function Vault:writeManifest(entry_dir, manifest)
     if not encrypted then
         return false, "Cannot encrypt manifest: " .. tostring(enc_err)
     end
-    local manifest_path = entry_dir .. "/" .. MANIFEST_FILENAME
-    local tmp_path = manifest_path .. ".tmp"
-    local ok_w, w_err = writeFileAll(tmp_path, encrypted)
+    local ok_w, w_err = writeFileAtomic(entry_dir .. "/" .. MANIFEST_FILENAME, encrypted)
     if not ok_w then
         return false, "Cannot write manifest: " .. tostring(w_err)
-    end
-    os.remove(manifest_path)
-    local ok_ren, ren_err = os.rename(tmp_path, manifest_path)
-    if not ok_ren then
-        os.remove(tmp_path)
-        return false, "Cannot finalize manifest: " .. tostring(ren_err)
     end
     return true
 end
@@ -216,8 +206,7 @@ function Vault:readManifest(folder_id)
     if not ok_init then
         return nil, init_err
     end
-    local manifest_path = self.vault_dir .. "/" .. folder_id .. "/" .. MANIFEST_FILENAME
-    local ciphertext, r_err = readFileAll(manifest_path)
+    local ciphertext, r_err = readFileAll(self.vault_dir .. "/" .. folder_id .. "/" .. MANIFEST_FILENAME)
     if not ciphertext then
         return nil, "Cannot read manifest: " .. tostring(r_err)
     end
@@ -232,7 +221,102 @@ function Vault:readManifest(folder_id)
     return manifest
 end
 
-function Vault:hideFolder(folder_path)
+local Job = {}
+Job.__index = Job
+
+function Job:fraction()
+    if self.bytes_total > 0 then
+        return math.min(1, self.bytes_done / self.bytes_total)
+    end
+    if #self.files > 0 then
+        return self.files_done / #self.files
+    end
+    return 1
+end
+
+function Job:_fail(err)
+    if self.current then
+        self.current:abort()
+        self.current = nil
+    end
+    self.failed = true
+    self:cleanup()
+    return nil, err
+end
+
+function Job:step(budget_s)
+    if self.finished then
+        return true
+    end
+    if self.failed or self.cancelled then
+        return nil, "Job is no longer active"
+    end
+    local deadline = os.clock() + (budget_s or math.huge)
+    repeat
+        if not self.current then
+            local idx = self.files_done + 1
+            if idx > #self.files then
+                local ok_fin, fin_err = self:finalize()
+                if not ok_fin then
+                    return self:_fail(fin_err)
+                end
+                self.finished = true
+                return true
+            end
+            local fjob, open_err = self:openFile(self.files[idx])
+            if not fjob then
+                return self:_fail(open_err)
+            end
+            self.current = fjob
+        end
+        local done, info = self.current:step()
+        if done == nil then
+            local rel = self.files[self.files_done + 1].rel_path
+            self.current = nil
+            return self:_fail("Failed to process " .. tostring(rel) .. ": " .. tostring(info))
+        elseif done then
+            self:fileDone(self.files[self.files_done + 1], self.current.result)
+            self.current = nil
+            self.files_done = self.files_done + 1
+        else
+            self.bytes_done = self.bytes_done + info
+        end
+    until os.clock() >= deadline
+    return false
+end
+
+function Job:cancel()
+    if self.finished or self.failed or self.cancelled then
+        return
+    end
+    self.cancelled = true
+    if self.current then
+        self.current:abort()
+        self.current = nil
+    end
+    self:cleanup()
+end
+
+local function newJob(fields)
+    fields.files_done = 0
+    fields.bytes_done = 0
+    fields.bytes_total = fields.bytes_total or 0
+    return setmetatable(fields, Job)
+end
+
+local function runJobToEnd(job)
+    while true do
+        local done, err = job:step()
+        if done == nil then
+            return nil, err
+        end
+        if done then
+            return true
+        end
+    end
+end
+
+function Vault:startHide(folder_path)
     local ok_init, init_err = self:ensureInitialized()
     if not ok_init then
         return nil, init_err
@@ -246,20 +330,9 @@ function Vault:hideFolder(folder_path)
         return nil, "Selected path is not a valid folder"
     end
 
-    local _, folder_name = Vault.splitParentAndName(norm_path)
-    local folder_id = crypto.uuid4()
-    local entry_dir = self.vault_dir .. "/" .. folder_id
-    local blobs_dir = entry_dir .. "/" .. BLOBS_DIRNAME
-
-    local ok_mk, mk_err = util.makePath(blobs_dir)
-    if not ok_mk then
-        self:purgeDir(entry_dir)
-        return nil, "Cannot create vault entry directory: " .. tostring(mk_err)
-    end
-
     local dirs = {}
     local files = {}
-    local total_size = 0
+    local bytes_total = 0
     local skipped_symlinks = 0
 
     local function walk(abs_dir, rel_dir)
@@ -280,18 +353,10 @@ function Vault:hideFolder(folder_path)
                         return false, sub_err
                     end
                 elseif attr.mode == "file" then
-                    local blob_id = crypto.uuid4()
-                    local blob_path = blobs_dir .. "/" .. blob_id
-                    local info, enc_err = crypto.encryptFile(abs_child, blob_path, self.key)
-                    if not info then
-                        return false, "Failed to encrypt " .. rel_child .. ": " .. tostring(enc_err)
-                    end
-                    total_size = total_size + info.size
+                    bytes_total = bytes_total + (tonumber(attr.size) or 0)
                     files[#files + 1] = {
+                        abs_path = abs_child,
                         rel_path = rel_child,
-                        blob_id = blob_id,
-                        size = info.size,
-                        sha256 = info.sha256,
                         mtime = attr.modification or 0,
                     }
                 end
@@ -302,38 +367,91 @@ function Vault:hideFolder(folder_path)
 
     local ok_walk, walk_err = walk(norm_path, "")
     if not ok_walk then
-        self:purgeDir(entry_dir)
         return nil, walk_err
     end
 
-    local manifest = {
-        version = 1,
-        id = folder_id,
+    local _parent, folder_name = Vault.splitParentAndName(norm_path)
+    local folder_id = crypto.uuid4()
+    local entry_dir = self.vault_dir .. "/" .. folder_id
+    local blobs_dir = entry_dir .. "/" .. BLOBS_DIRNAME
+
+    local ok_mk, mk_err = util.makePath(blobs_dir)
+    if not ok_mk then
+        self:purgeDir(entry_dir)
+        return nil, "Cannot create vault entry directory: " .. tostring(mk_err)
+    end
+
+    local vault = self
+    local out_files = {}
+    local total_size = 0
+
+    local job = newJob{
+        kind = "hide",
         name = folder_name,
-        original_path = norm_path,
-        hidden_at = os.time(),
-        file_count = #files,
-        dir_count = #dirs,
-        total_size = total_size,
-        skipped_symlinks = skipped_symlinks,
-        dirs = dirs,
         files = files,
+        bytes_total = bytes_total,
     }
 
-    local ok_man, man_err = self:writeManifest(entry_dir, manifest)
-    if not ok_man then
-        self:purgeDir(entry_dir)
-        return nil, man_err
+    function job.openFile(_self, f)
+        f.blob_id = crypto.uuid4()
+        return crypto.openEncryptJob(f.abs_path, blobs_dir .. "/" .. f.blob_id, vault.key)
     end
 
-    -- Manifest is safely written and encrypted; now delete the original folder
-    local ok_del, del_err = self:purgeDir(norm_path)
-    if not ok_del then
-        logger.err("hidefolders: encrypted safely, but failed to delete original folder:", norm_path, del_err)
-        return manifest, "Folder encrypted into vault, but could not remove original folder: " .. tostring(del_err)
+    function job.fileDone(_self, f, res)
+        total_size = total_size + res.size
+        out_files[#out_files + 1] = {
+            rel_path = f.rel_path,
+            blob_id = f.blob_id,
+            size = res.size,
+            checksum = res.checksum,
+            mtime = f.mtime,
+        }
     end
 
-    return manifest
+    function job.finalize(self_job)
+        local manifest = {
+            version = 2,
+            id = folder_id,
+            name = folder_name,
+            original_path = norm_path,
+            hidden_at = os.time(),
+            file_count = #out_files,
+            dir_count = #dirs,
+            total_size = total_size,
+            skipped_symlinks = skipped_symlinks,
+            dirs = dirs,
+            files = out_files,
+        }
+        local ok_man, man_err = vault:writeManifest(entry_dir, manifest)
+        if not ok_man then
+            return false, man_err
+        end
+        self_job.result = manifest
+        local ok_del, del_err = vault:purgeDir(norm_path)
+        if not ok_del then
+            logger.err("hidefolders: encrypted safely, but failed to delete original folder:", norm_path, del_err)
+            self_job.warning = "Folder encrypted into vault, but could not remove original folder: " .. tostring(del_err)
+        end
+        return true
+    end
+
+    function job.cleanup(_self)
+        vault:purgeDir(entry_dir)
+    end
+
+    return job
+end
+
+function Vault:hideFolder(folder_path)
+    local job, err = self:startHide(folder_path)
+    if not job then
+        return nil, err
+    end
+    local ok, run_err = runJobToEnd(job)
+    if not ok then
+        return nil, run_err
+    end
+    return job.result, job.warning
 end
 
 function Vault:listHiddenFolders()
@@ -364,7 +482,7 @@ function Vault:listHiddenFolders()
     return results
 end
 
-function Vault:restoreFolder(folder_id, target_path_override)
+function Vault:startRestore(folder_id, target_path_override)
     local manifest, read_err = self:readManifest(folder_id)
     if not manifest then
         return nil, read_err
@@ -375,11 +493,11 @@ function Vault:restoreFolder(folder_id, target_path_override)
         return nil, "Invalid restore destination path"
     end
 
-    if not target_path_override and lfs.symlinkattributes(dest_root, "mode") then
+    if lfs.symlinkattributes(dest_root, "mode") then
+        if target_path_override then
+            return nil, "Restore destination already exists: " .. dest_root
+        end
         return nil, "TARGET_EXISTS", dest_root
-    end
-    if target_path_override and lfs.symlinkattributes(dest_root, "mode") then
-        return nil, "Restore destination already exists: " .. dest_root
     end
 
     local ok_root, root_err = util.makePath(dest_root)
@@ -388,51 +506,80 @@ function Vault:restoreFolder(folder_id, target_path_override)
     end
 
     local dirs = manifest.dirs or {}
-    for _, rel_dir in ipairs(dirs) do
-        if rel_dir:find("..", 1, true) then
+    for _i, rel_dir in ipairs(dirs) do
+        if type(rel_dir) ~= "string" or rel_dir:find("..", 1, true) then
             self:purgeDir(dest_root)
             return nil, "Invalid directory path in manifest"
         end
-        local abs_dir = dest_root .. "/" .. rel_dir
-        local ok_d, d_err = util.makePath(abs_dir)
+        local ok_d, d_err = util.makePath(dest_root .. "/" .. rel_dir)
         if not ok_d then
             self:purgeDir(dest_root)
             return nil, "Cannot recreate subfolder " .. rel_dir .. ": " .. tostring(d_err)
         end
     end
 
-    local blobs_dir = self.vault_dir .. "/" .. folder_id .. "/" .. BLOBS_DIRNAME
     local files = manifest.files or {}
-    for _, entry in ipairs(files) do
+    local bytes_total = 0
+    for _i, entry in ipairs(files) do
         if type(entry.rel_path) ~= "string" or entry.rel_path:find("..", 1, true) or not isValidFolderId(entry.blob_id) then
             self:purgeDir(dest_root)
             return nil, "Corrupted file entry in manifest"
         end
+        bytes_total = bytes_total + (tonumber(entry.size) or 0)
+    end
+
+    local vault = self
+    local entry_dir = self.vault_dir .. "/" .. folder_id
+    local blobs_dir = entry_dir .. "/" .. BLOBS_DIRNAME
+
+    local job = newJob{
+        kind = "restore",
+        name = manifest.name or folder_id,
+        manifest = manifest,
+        files = files,
+        bytes_total = bytes_total,
+    }
+
+    function job.openFile(_self, entry)
         local dst_path = dest_root .. "/" .. entry.rel_path
         local parent_dir = Vault.splitParentAndName(dst_path)
         if lfs.attributes(parent_dir, "mode") ~= "directory" then
             local ok_p, p_err = util.makePath(parent_dir)
             if not ok_p then
-                self:purgeDir(dest_root)
                 return nil, "Cannot create parent directory for " .. entry.rel_path .. ": " .. tostring(p_err)
             end
         end
-        local blob_path = blobs_dir .. "/" .. entry.blob_id
-        local dec_info, dec_err = crypto.decryptFile(blob_path, dst_path, self.key, entry.sha256)
-        if not dec_info then
-            self:purgeDir(dest_root)
-            return nil, "Failed to restore " .. entry.rel_path .. ": " .. tostring(dec_err)
+        return crypto.openDecryptJob(blobs_dir .. "/" .. entry.blob_id, dst_path, vault.key, entry.checksum)
+    end
+
+    function job.fileDone() end
+
+    function job.finalize(self_job)
+        local ok_del, del_err = vault:purgeDir(entry_dir)
+        if not ok_del then
+            logger.warn("hidefolders: restored folder, but failed to clean vault entry:", entry_dir, del_err)
         end
+        self_job.result = dest_root
+        return true
     end
 
-    -- All files restored and verified; remove vault entry
-    local entry_dir = self.vault_dir .. "/" .. folder_id
-    local ok_del, del_err = self:purgeDir(entry_dir)
-    if not ok_del then
-        logger.warn("hidefolders: restored folder, but failed to clean vault entry:", entry_dir, del_err)
+    function job.cleanup(_self)
+        vault:purgeDir(dest_root)
     end
 
-    return dest_root, manifest
+    return job
+end
+
+function Vault:restoreFolder(folder_id, target_path_override)
+    local job, err, conflict = self:startRestore(folder_id, target_path_override)
+    if not job then
+        return nil, err, conflict
+    end
+    local ok, run_err = runJobToEnd(job)
+    if not ok then
+        return nil, run_err
+    end
+    return job.result, job.manifest
 end
 
 function Vault:deleteHiddenFolder(folder_id)

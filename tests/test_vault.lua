@@ -93,6 +93,42 @@ local ok_all, err_all = pcall(function()
         assert(#vault:listHiddenFolders() == 0, "Vault should be empty after restore")
     end)
 
+    check("startHide job runs incrementally and cancel leaves folder untouched", function()
+        local src = fs.base .. "/books/stepwise"
+        fs.makePath(src)
+        writeFile(src .. "/a.txt", string.rep("A", 200000))
+        writeFile(src .. "/b.txt", "small")
+
+        local job, err = vault:startHide(src)
+        assert(job, "startHide failed: " .. tostring(err))
+        assert(#job.files == 2, "Expected 2 files in job")
+        local done = job:step(0) -- one chunk only
+        assert(done == false, "Expected job to need more steps")
+        job:cancel()
+        assert(readFile(src .. "/a.txt") == string.rep("A", 200000), "Cancel must not touch originals")
+        assert(#vault:listHiddenFolders() == 0, "Cancel must remove partial vault entry")
+
+        local job2 = assert(vault:startHide(src))
+        local steps = 0
+        repeat
+            done, err = job2:step(0)
+            steps = steps + 1
+            assert(done ~= nil, "step failed: " .. tostring(err))
+        until done
+        assert(steps > 2, "Expected multiple steps, got " .. steps)
+        assert(job2.result and job2.result.file_count == 2, "Missing manifest result")
+        assert(fs.attr(src, "mode") == nil, "Original folder should be removed")
+
+        local rjob = assert(vault:startRestore(job2.result.id))
+        repeat
+            done, err = rjob:step(0)
+            assert(done ~= nil, "restore step failed: " .. tostring(err))
+        until done
+        assert(readFile(src .. "/a.txt") == string.rep("A", 200000), "Restored content mismatch")
+        assert(#vault:listHiddenFolders() == 0, "Vault should be empty after restore")
+        fs.purgeDir(src)
+    end)
+
     check("deleteHiddenFolder permanently removes vault entry", function()
         local m2, herr = vault:hideFolder(alt_path)
         assert(m2 and not herr, "Second hideFolder failed: " .. tostring(herr))
