@@ -16,7 +16,7 @@ A **KOReader** plugin that hides specific folders by scrambling their contents a
   - Automatically rolls back on error — the original folder is deleted only after encryption and manifest writing succeed.
 - **Hidden Folders manager**: **Tools → Hide Folders → View hidden folders**
   - Lists hidden folders with name, file count, total size, hidden timestamp, original path, and vault UUID.
-  - **Restore folder**: Decrypts, verifies checksums, and restores to the original path (with progress and tap-to-cancel). If the original path already exists, prompts to restore to `<name>_restored_<YYYYMMDD_HHMMSS>` instead.
+  - **Restore folder**: Decrypts, verifies checksums, and restores to the original path by default, or to another folder you pick with **Choose another location…** (with progress and tap-to-cancel). If the destination already exists, offers `<name>_restored_<YYYYMMDD_HHMMSS>` or picking another location.
   - **Delete permanently**: Permanently removes the hidden folder from the vault (with confirmation dialog).
 - **Optional PIN lock**: **Tools → Hide Folders → PIN lock** to set, change, or remove a PIN protecting the hidden folders view (stored as a salted hash with 2,000 SHA-256 rounds).
 - **Dispatcher action**: Assign **Hide Folders: view hidden folders** to gestures, profiles, or hotkeys in KOReader settings.
@@ -73,7 +73,7 @@ lua tests/run_tests.lua
 ### View, restore, or delete hidden folders
 1. Go to **Tools → Hide Folders → View hidden folders** (enter your PIN if enabled).
 2. Tap a hidden folder to choose an action:
-   - **Restore folder**: Restore to the original path with checksum verification.
+   - **Restore folder**: Choose **Restore to original location** (default) or **Choose another location…** to pick a parent folder; the folder is restored as `<chosen folder>/<name>` with checksum verification.
    - **Delete permanently**: Permanently delete the hidden folder from the device.
 
 ## Storage & Security

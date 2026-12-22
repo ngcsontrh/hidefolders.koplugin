@@ -132,6 +132,14 @@ function Vault:ensureInitialized()
     return true
 end
 
+function Vault:isVaultPath(path)
+    local norm = Vault.normalizePath(path)
+    if norm == "" then
+        return false
+    end
+    return isSameOrDescendant(norm, self.vault_dir) or isSameOrDescendant(self.vault_dir, norm)
+end
+
 function Vault:isProtectedPath(path)
     local norm = Vault.normalizePath(path)
     if norm == "" or norm == "/" then
@@ -140,10 +148,7 @@ function Vault:isProtectedPath(path)
     if self.data_dir ~= "" and isSameOrDescendant(self.data_dir, norm) then
         return true
     end
-    if isSameOrDescendant(self.vault_dir, norm) or isSameOrDescendant(norm, self.vault_dir) then
-        return true
-    end
-    return false
+    return self:isVaultPath(norm)
 end
 
 local function purgeDirLua(dir_path)
@@ -370,7 +375,7 @@ function Vault:startHide(folder_path)
         return nil, walk_err
     end
 
-    local _parent, folder_name = Vault.splitParentAndName(norm_path)
+    local folder_name = select(2, Vault.splitParentAndName(norm_path))
     local folder_id = crypto.uuid4()
     local entry_dir = self.vault_dir .. "/" .. folder_id
     local blobs_dir = entry_dir .. "/" .. BLOBS_DIRNAME
@@ -492,11 +497,11 @@ function Vault:startRestore(folder_id, target_path_override)
     if dest_root == "" or dest_root == "/" then
         return nil, "Invalid restore destination path"
     end
+    if self:isVaultPath(dest_root) then
+        return nil, "Cannot restore into the vault directory"
+    end
 
     if lfs.symlinkattributes(dest_root, "mode") then
-        if target_path_override then
-            return nil, "Restore destination already exists: " .. dest_root
-        end
         return nil, "TARGET_EXISTS", dest_root
     end
 

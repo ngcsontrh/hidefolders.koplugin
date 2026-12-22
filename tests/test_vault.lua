@@ -137,6 +137,35 @@ local ok_all, err_all = pcall(function()
         assert(ok_del and not del_err, "deleteHiddenFolder failed: " .. tostring(del_err))
         assert(#vault:listHiddenFolders() == 0, "Vault should be empty after delete")
     end)
+
+    check("restore to a user-chosen location validates and restores there", function()
+        local src = fs.base .. "/books/movable"
+        fs.makePath(src .. "/inner")
+        writeFile(src .. "/note.txt", "hello")
+        local m = assert(vault:hideFolder(src))
+
+        local other_parent = fs.base .. "/elsewhere"
+        fs.makePath(other_parent .. "/movable")
+        local res, code, conflict = vault:restoreFolder(m.id, other_parent .. "/movable")
+        assert(res == nil and code == "TARGET_EXISTS", "Expected TARGET_EXISTS for custom path, got " .. tostring(code))
+        assert(conflict == other_parent .. "/movable", "Conflict path mismatch")
+
+        local in_vault, v_err = vault:restoreFolder(m.id, vault.vault_dir .. "/movable")
+        assert(in_vault == nil and tostring(v_err):find("vault"), "Restoring into vault must be rejected")
+
+        local vault_parent, vp_err = vault:restoreFolder(m.id, vault.data_dir)
+        assert(vault_parent == nil and tostring(vp_err):find("vault"), "Restoring to vault ancestor must be rejected")
+
+        fs.purgeDir(other_parent .. "/movable")
+        local target = other_parent .. "/deep/movable"
+        local restored = assert(vault:restoreFolder(m.id, target))
+        assert(restored == target, "Restore path mismatch")
+        assert(readFile(target .. "/note.txt") == "hello", "Restored content mismatch")
+        assert(fs.attr(target .. "/inner", "mode") == "directory", "Empty subdir not restored")
+        assert(fs.attr(src, "mode") == nil, "Original location must stay empty")
+        assert(#vault:listHiddenFolders() == 0, "Vault should be empty after restore")
+        fs.purgeDir(other_parent)
+    end)
 end)
 
 fs.cleanup()

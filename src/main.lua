@@ -106,8 +106,10 @@ function HideFolders:init()
                 {
                     text = _("Hide folder"),
                     callback = function()
-                        if self.ui.file_dialog then
-                            UIManager:close(self.ui.file_dialog)
+                        local chooser = self:getFileChooser()
+                        local file_dialog = (chooser and chooser.file_dialog) or self.ui.file_dialog
+                        if file_dialog then
+                            UIManager:close(file_dialog)
                         end
                         self:confirmHideFolder(file)
                     end,
@@ -174,7 +176,6 @@ function HideFolders:getPluginPath()
             return plugin_path:gsub("[/\\]$", "")
         end
     end
-    local DataStorage = require("datastorage")
     local candidates = {
         DataStorage:getDataDir() .. "/plugins/hidefolders.koplugin",
         "plugins/hidefolders.koplugin",
@@ -500,7 +501,7 @@ function HideFolders:confirmHideFolder(folder_path)
         return
     end
 
-    local _parent, folder_name = Vault.splitParentAndName(norm)
+    local folder_name = select(2, Vault.splitParentAndName(norm))
     UIManager:show(ConfirmBox:new{
         text = T(
             _("Hide folder \"%1\"?\n\nAll files inside will be scrambled and renamed to UUIDv4 so they cannot be opened directly.\n\nPath: %2"),
@@ -798,6 +799,47 @@ function HideFolders:showFolderActionsDialog(entry)
     UIManager:show(dialog)
 end
 
+function HideFolders:showRestoreConflictDialog(entry, existing)
+    local alt_path = existing .. "_restored_" .. os.date("%Y%m%d_%H%M%S")
+    local dialog
+    dialog = ButtonDialog:new{
+        title = T(
+            _("The destination already exists:\n%1\n\nRestore to a new folder instead?\n%2"),
+            existing,
+            alt_path
+        ),
+        buttons = {
+            {
+                {
+                    text = _("Restore to new folder"),
+                    callback = function()
+                        UIManager:close(dialog)
+                        self:performRestore(entry, alt_path)
+                    end,
+                },
+            },
+            {
+                {
+                    text = _("Choose another location…"),
+                    callback = function()
+                        UIManager:close(dialog)
+                        self:chooseRestoreLocation(entry)
+                    end,
+                },
+            },
+            {
+                {
+                    text = _("Cancel"),
+                    callback = function()
+                        UIManager:close(dialog)
+                    end,
+                },
+            },
+        },
+    }
+    UIManager:show(dialog)
+end
+
 function HideFolders:performRestore(entry, target_override)
     if self:isBusy() then
         return
@@ -805,18 +847,7 @@ function HideFolders:performRestore(entry, target_override)
     local job, err, conflict_path = self.vault:startRestore(entry.id, target_override)
     if not job then
         if err == "TARGET_EXISTS" then
-            local alt_path = (conflict_path or entry.original_path) .. "_restored_" .. os.date("%Y%m%d_%H%M%S")
-            UIManager:show(ConfirmBox:new{
-                text = T(
-                    _("The original path already exists:\n%1\n\nRestore to a new folder instead?\n%2"),
-                    conflict_path or entry.original_path,
-                    alt_path
-                ),
-                ok_text = _("Restore here"),
-                ok_callback = function()
-                    self:performRestore(entry, alt_path)
-                end,
-            })
+            self:showRestoreConflictDialog(entry, conflict_path or target_override or entry.original_path)
         else
             showInfo(T(_("Failed to restore folder:\n%1"), tostring(err)))
         end
@@ -846,18 +877,109 @@ function HideFolders:performRestore(entry, target_override)
     })
 end
 
+-- Returns the restore destination when restoring into parent_dir: <parent_dir>/<folder name>.
+function HideFolders:buildRestoreTarget(entry, parent_dir)
+    local parent = Vault.normalizePath(parent_dir)
+    if parent == "" then
+        return nil
+    end
+    local name = entry.name
+    if not name or name == "" or name == "/" then
+        name = select(2, Vault.splitParentAndName(entry.original_path or ""))
+    end
+    if not name or name == "" or name == "/" then
+        name = entry.id
+    end
+    if parent == "/" then
+        return "/" .. name
+    end
+    return parent .. "/" .. name
+end
+
+-- Picks the starting directory for the restore location picker: the closest
+-- existing ancestor of the original path, falling back to the File Manager path.
+function HideFolders:getRestorePickerStartPath(entry)
+    local parent = Vault.splitParentAndName(entry.original_path or "")
+    while parent and parent ~= "/" and lfs.attributes(parent, "mode") ~= "directory" do
+        parent = Vault.splitParentAndName(parent)
+    end
+    if parent and parent ~= "/" then
+        return parent
+    end
+    local chooser = self:getFileChooser()
+    return (chooser and chooser.path) or DataStorage:getDataDir()
+end
+
+function HideFolders:chooseRestoreLocation(entry)
+    UIManager:show(PathChooser:new{
+        title = _("Select folder to restore into"),
+        select_directory = true,
+        select_file = false,
+        show_files = false,
+        path = self:getRestorePickerStartPath(entry),
+        onConfirm = function(parent_dir)
+            local target = self:buildRestoreTarget(entry, parent_dir)
+            if not target then
+                showInfo(_("Invalid restore destination path."))
+                return
+            end
+            if self.vault:isVaultPath(target) then
+                showInfo(_("Cannot restore into the vault directory."))
+                return
+            end
+            UIManager:show(ConfirmBox:new{
+                text = T(
+                    _("Restore folder \"%1\" to:\n%2\n\nAll files will be decrypted and verified."),
+                    entry.name or entry.id,
+                    target
+                ),
+                ok_text = _("Restore"),
+                ok_callback = function()
+                    self:performRestore(entry, target)
+                end,
+            })
+        end,
+    })
+end
+
 function HideFolders:confirmRestoreFolder(entry)
-    UIManager:show(ConfirmBox:new{
-        text = T(
-            _("Restore folder \"%1\" to:\n%2\n\nAll files will be decrypted and verified."),
+    local dialog
+    dialog = ButtonDialog:new{
+        title = T(
+            _("Restore folder \"%1\"\n\nOriginal location:\n%2\n\nAll files will be decrypted and verified."),
             entry.name or entry.id,
             entry.original_path or ""
         ),
-        ok_text = _("Restore"),
-        ok_callback = function()
-            self:performRestore(entry, nil)
-        end,
-    })
+        buttons = {
+            {
+                {
+                    text = _("Restore to original location"),
+                    callback = function()
+                        UIManager:close(dialog)
+                        self:performRestore(entry, nil)
+                    end,
+                },
+            },
+            {
+                {
+                    text = _("Choose another location…"),
+                    callback = function()
+                        UIManager:close(dialog)
+                        self:chooseRestoreLocation(entry)
+                    end,
+                },
+            },
+            {
+                {
+                    text = _("Cancel"),
+                    callback = function()
+                        UIManager:close(dialog)
+                    end,
+                },
+            },
+        },
+    }
+    UIManager:show(dialog)
 end
 
 function HideFolders:confirmDeleteHiddenFolder(entry)
