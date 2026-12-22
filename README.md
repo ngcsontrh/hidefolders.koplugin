@@ -1,100 +1,88 @@
 # Hide Folders (`hidefolders.koplugin`)
 
-A **KOReader** plugin that hides specific folders by scrambling their contents and renaming both folders and files to **UUIDv4** (with no file extensions) so they cannot be opened directly from file browsers or other apps.
+A **KOReader** plugin that lets you hide private folders from your library and file browser, browse and read their files directly inside KOReader, and restore or delete them anytime.
+
+## Screenshots
+
+| Hide a folder from File Manager | Plugin Menu |
+| :---: | :---: |
+| ![Hide folder option in File Manager long-press dialog](docs/images/hide-folder.png) | ![Hide Folders submenu in KOReader](docs/images/menu.png) |
+| **Hidden Folders List** | **Restore or Delete Actions** |
+| ![Hidden Folders manager showing a hidden folder](docs/images/hidden-folders.png) | ![Long-press actions dialog to restore or delete a hidden folder](docs/images/folder-actions.png) |
 
 ## Features
 
-- **Hide directly from File Manager**: Long-press a folder → select **Hide folder**.
-- **Hide from main menu**: **Tools → Hide Folders → Hide a folder...** to pick a folder via `PathChooser`.
-- **Encryption & UUIDv4 renaming**:
-  - Each hidden folder is stored in the vault under a UUIDv4 directory name (e.g., `3f2504e0-4f89-41d3-9a0c-0305e82c3301`).
-  - Every file inside is renamed to a **UUIDv4 with no extension** and scrambled with a fast XOR keystream (xorshift128 seeded from SHA-256 of a dedicated 32-byte key + a random 16-byte nonce per file). Uses LuaJIT FFI, so it is fast on e-reader CPUs. This is obfuscation against casual access, not strong cryptography.
-  - Computes a 32-bit checksum for each file to detect corruption upon restore.
-  - Metadata (original name, original path, subfolder structure, file list, checksums) is stored in a scrambled, checksummed `manifest.bin`.
-  - Runs in the background in small steps with a progress message (files, %, size). **Tap the message to cancel**; cancelling leaves the original folder untouched.
-  - Protects `/`, KOReader's `DataDir`, and the vault directory itself (plus their ancestors) from being hidden accidentally.
-  - Automatically rolls back on error — the original folder is deleted only after encryption and manifest writing succeed.
-- **Hidden Folders manager**: **Tools → Hide Folders → View hidden folders**
-  - Lists hidden folders with name, file count, total size, hidden timestamp, original path, and vault UUID.
-  - **Browse contents**: Tap a hidden folder to view its subfolders and files (with names and sizes).
-  - **Read directly**: Tap any supported file inside a hidden folder to temporarily decrypt it to `.hidefolders_vault/.preview/` and open it directly in KOReader. Closing the book removes the temporary file and scrubs it from reading history.
-  - **Long-press folder actions**: Long-press a hidden folder to open the actions dialog (**Restore folder** / **Delete permanently**).
-  - **Restore folder**: Decrypts, verifies checksums, and restores to the original path by default, or to another folder you pick with **Choose another location…** (with progress and tap-to-cancel). If the destination already exists, offers `<name>_restored_<YYYYMMDD_HHMMSS>` or picking another location.
-  - **Delete permanently**: Permanently removes the hidden folder from the vault (with confirmation dialog).
-- **Optional PIN lock**: **Tools → Hide Folders → PIN lock** to set, change, or remove a PIN protecting the hidden folders view (stored as a salted hash with 2,000 SHA-256 rounds).
-- **Dispatcher action**: Assign **Hide Folders: view hidden folders** to gestures, profiles, or hotkeys in KOReader settings.
-- **Version updates**: Use **Tools → Hide Folders → Check for update** to check the latest GitHub release and install it with confirmation. Automatic update checks can be enabled under **Automatic update check** (disabled by default). KOReader is asked to restart after a successful update.
-
-## Repository Structure
-
-```text
-hidefolders.koplugin/
-├── src/                      # Self-contained plugin code for deploy / CI-CD
-│   ├── _meta.lua
-│   ├── main.lua
-│   ├── hidefolders_crypto.lua
-│   └── hidefolders_vault.lua
-├── tests/                    # Automated test & static check suite
-│   ├── mocks.lua
-│   ├── run_tests.lua
-│   ├── test_crypto.lua
-│   └── test_vault.lua
-└── README.md
-```
+- **Quick hiding**: Hide a folder straight from KOReader's File Manager or pick one from the plugin menu.
+- **Hidden and scrambled storage**: Files inside hidden folders are renamed without extensions and scrambled so they cannot be browsed or opened directly by other apps.
+- **Safe background processing**: Shows progress while hiding or restoring. Tap the progress message to cancel safely. If anything goes wrong while hiding, your original folder is kept untouched.
+- **Built-in browser & reader**: Browse subfolders and open supported files directly from the hidden folders list. When you close the file, temporary data is cleaned up and removed from reading history.
+- **Flexible restore**: Restore a folder back to its original location or pick a new destination folder.
+- **Optional PIN lock**: Protect access to your hidden folders list with a PIN.
+- **Gesture & hotkey shortcut**: Assign **Hide Folders: view hidden folders** to any gesture, profile, or hotkey in KOReader settings.
+- **In-app updates**: Check for and install new releases directly inside KOReader.
 
 ## Installation
 
-1. Copy the **contents of `src/`** into `koreader/plugins/hidefolders.koplugin/` (for CI/CD packaging, bundle only the files inside `src/` into a `hidefolders.koplugin/` folder):
+1. Download `hidefolders.koplugin.zip` from the [Latest Release](https://github.com/ngcsontrh/hidefolders.koplugin/releases/latest).
+2. Extract the zip file so the `hidefolders.koplugin` folder is placed inside your device's KOReader `plugins/` directory:
    - **Kindle**: `koreader/plugins/hidefolders.koplugin/`
    - **Kobo**: `.adds/koreader/plugins/hidefolders.koplugin/`
    - **Android**: `/sdcard/koreader/plugins/hidefolders.koplugin/`
    - **Linux / Desktop**: `~/.config/koreader/plugins/hidefolders.koplugin/`
-2. Ensure the installed folder is not nested an extra level deep:
-   ```text
-   plugins/hidefolders.koplugin/
-   ├── _meta.lua
-   ├── main.lua
-   ├── hidefolders_crypto.lua
-   └── hidefolders_vault.lua
-   ```
-3. Restart KOReader. The plugin will appear under **Tools → Plugin management → Hide Folders**.
-
-## Running Tests
-
-Requires `lua` (Lua 5.4+ or compatible LuaJIT). From the repository root, run:
-
-```sh
-lua tests/run_tests.lua
-```
+3. Make sure the folder is not nested an extra level deep (for example, avoid `plugins/hidefolders.koplugin/hidefolders.koplugin/`).
+4. Restart KOReader. You can access the plugin under **Tools → More tools → Hide Folders** (and see it listed under **Tools → More tools → Plugin management**).
 
 ## Usage
 
 ### Hide a folder
-- **Quick method**: In KOReader's File Manager, long-press the target folder → select **Hide folder** → confirm **Hide**.
-- **Menu method**: Go to **Tools → Hide Folders → Hide a folder...** → choose a folder → confirm **Hide**.
 
-### Browse, read, restore, or delete hidden folders
-1. Go to **Tools → Hide Folders → View hidden folders** (enter your PIN if enabled).
-2. **Tap** a hidden folder to browse its subfolders and files:
-   - Tap a subfolder (or `..` / the back arrow) to navigate.
-   - Tap a file to decrypt it temporarily and open it directly in KOReader (automatically cleaned up and removed from history when closed).
-   - Long-press a file to view its details (name, path, size, modified date) and open it.
-3. **Long-press** a hidden folder to open the actions dialog:
-   - **Restore folder**: Choose **Restore to original location** (default) or **Choose another location…** to pick a parent folder; the folder is restored as `<chosen folder>/<name>` with checksum verification.
-   - **Delete permanently**: Permanently delete the hidden folder from the device.
+- **From File Manager (quick)**: Long-press the folder you want to hide → tap **Hide folder** → confirm **Hide**.
+- **From the menu**: Go to **Tools → More tools → Hide Folders → Hide a folder...** → select a folder → confirm **Hide**.
 
-## Storage & Security
+Important system folders (such as `/` and KOReader's own data/vault folders) are protected and cannot be hidden accidentally.
 
-- Default vault location: `<KOReader DataDir>/.hidefolders_vault/`
-  - `.key`: Randomly generated 32-byte master key.
-  - `<folder-uuid4>/manifest.bin`: Scrambled, checksummed metadata.
-  - `<folder-uuid4>/blobs/<file-uuid4>`: Encrypted file blobs without original names or extensions.
-- PIN settings (if enabled): `<KOReader SettingsDir>/hidefolders.lua`.
+### Browse and read hidden files
+
+1. Go to **Tools → More tools → Hide Folders → View hidden folders** (enter your PIN if enabled).
+2. Tap a hidden folder to browse its subfolders and files.
+3. Tap a file to open and read it directly in KOReader. Closing the book automatically cleans up the temporary copy and removes it from your reading history.
+4. Long-press a file to view its details (name, path, size, and modified date) or open it.
+
+### Restore or delete a hidden folder
+
+1. Open **Tools → More tools → Hide Folders → View hidden folders**.
+2. Long-press the hidden folder you want to manage:
+   - **Restore folder**: Choose **Restore to original location** or **Choose another location…** to restore it elsewhere. If a folder with the same name already exists at the destination, you will be asked how to proceed.
+   - **Delete permanently**: Permanently removes the hidden folder after confirmation. This cannot be undone.
+
+### PIN lock
+
+Go to **Tools → More tools → Hide Folders → PIN lock** to **Set PIN**, **Change PIN**, or **Remove PIN**. When enabled, you will be asked for your PIN before viewing hidden folders.
+
+### Shortcut gesture or hotkey
+
+In KOReader settings, you can bind the action **Hide Folders: view hidden folders** to a gesture, profile, or hotkey for faster access.
+
+## Updating
+
+### Update directly in KOReader
+
+1. Make sure your device is connected to Wi-Fi / internet.
+2. Go to **Tools → More tools → Hide Folders → Check for update**.
+3. If a newer release is available, confirm to download and install it.
+4. Restart KOReader when prompted to start using the new version.
+
+You can also enable **Automatic update check** in the same menu (disabled by default) to have KOReader check for updates automatically on startup.
+
+### Update manually from GitHub Releases
+
+1. Download the newest `hidefolders.koplugin.zip` from the [Releases page](https://github.com/ngcsontrh/hidefolders.koplugin/releases/latest).
+2. Extract it and replace the existing `hidefolders.koplugin/` folder inside your KOReader `plugins/` directory.
+3. Restart KOReader. Your hidden folders and PIN setting are kept intact.
 
 ## Important Notes
 
-- **Do NOT delete or lose `.hidefolders_vault/.key`.** Without `.key`, vault contents **cannot be decrypted or restored**.
-- When backing up or migrating devices, back up the **entire** `.hidefolders_vault/` directory (including the hidden `.key` file).
-- Symbolic links (symlinks) are skipped while hiding folders to prevent infinite loops; any skipped count is reported when done.
-- Make sure you have free storage at least equal to the folder size before hiding (the original folder is removed only after encryption completes safely).
-- This plugin is designed for local privacy on e-readers (hiding content and preventing direct access). It does not replace full-disk encryption if an attacker has access to both the vault and `.key`.
+- **Back up your vault when changing devices**: Hidden folders are stored inside `<KOReader data folder>/.hidefolders_vault/`. If you back up your device or move to a new e-reader, copy the **entire** `.hidefolders_vault/` folder — including the hidden `.key` file inside it. **Do not delete `.key`**, or your hidden folders cannot be restored.
+- **Check free storage**: Before hiding a folder, make sure you have enough free space (at least equal to the folder's size). Your original folder is only removed after the hidden copy is safely created.
+- **Symbolic links**: Symbolic links inside a folder are skipped when hiding; the total skipped count is shown when finished.
+- **Privacy scope**: This plugin is meant for everyday local privacy on e-readers (hiding folders from casual browsing and preventing direct opening). It is not a substitute for full-disk encryption if someone has full access to your device storage and vault files.
