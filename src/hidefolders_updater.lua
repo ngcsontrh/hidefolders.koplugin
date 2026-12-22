@@ -4,6 +4,9 @@ local API_ROOT = "https://api.github.com"
 local REPO = "ngcsontrh/hidefolders.koplugin"
 local MAX_REDIRECTS = 5
 local REDIRECT_CODES = { [301] = true, [302] = true, [303] = true, [307] = true, [308] = true }
+local CHECKSUMS_ASSET_NAME = "sha256sums.txt"
+local HASH_CHUNK_SIZE = 65536
+local INSTALLED_SHA256_FILE = ".release_sha256"
 
 local function trim(value)
     if type(value) ~= "string" then
@@ -70,6 +73,76 @@ function M.pickAsset(release)
         return { name = "source code (zip)", source = true, api_url = release.zipball_url }
     end
     return nil
+end
+
+function M.pickChecksumsAsset(release)
+    if type(release) ~= "table" then
+        return nil
+    end
+    for _, asset in ipairs(release.assets or {}) do
+        if type(asset.name) == "string"
+            and asset.name:lower() == CHECKSUMS_ASSET_NAME
+            and type(asset.download_url) == "string"
+            and asset.download_url ~= ""
+        then
+            return asset
+        end
+    end
+    return nil
+end
+
+function M.findExpectedSha256(checksums_content, asset_filename)
+    if type(checksums_content) ~= "string" or checksums_content == ""
+        or type(asset_filename) ~= "string" or asset_filename == ""
+    then
+        return nil
+    end
+    local target = asset_filename:lower()
+    for line in checksums_content:gmatch("[^\r\n]+") do
+        local trimmed = trim(line)
+        if trimmed ~= "" then
+            local hash_part, name_part = trimmed:match("^([^%s]+)%s+(.+)$")
+            if hash_part and name_part then
+                name_part = trim(name_part):gsub("^%*", "")
+                if name_part:lower() == target
+                    and #hash_part == 64
+                    and hash_part:match("^[%da-fA-F]+$")
+                then
+                    return hash_part:lower()
+                end
+            end
+        end
+    end
+    return nil
+end
+
+function M.findExpectedFileSha256s(checksums_content)
+    local entries = {}
+    if type(checksums_content) ~= "string" or checksums_content == "" then
+        return entries
+    end
+    for line in checksums_content:gmatch("[^\r\n]+") do
+        local trimmed = trim(line)
+        if trimmed ~= "" then
+            local hash_part, name_part = trimmed:match("^([^%s]+)%s+(.+)$")
+            if hash_part and name_part and #hash_part == 64 and hash_part:match("^[%da-fA-F]+$") then
+                name_part = trim(name_part):gsub("^%*", ""):gsub("^%./", "")
+                local rel_path = name_part:match("^hidefolders%.koplugin/(.+)$")
+                if rel_path
+                    and rel_path ~= ""
+                    and not rel_path:match("^/")
+                    and not rel_path:find("..", 1, true)
+                    and not rel_path:find("\\", 1, true)
+                then
+                    entries[#entries + 1] = {
+                        path = rel_path,
+                        sha256 = hash_part:lower(),
+                    }
+                end
+            end
+        end
+    end
+    return entries
 end
 
 local function httpGet(url, outfile)
@@ -267,6 +340,123 @@ local function findPluginRoot(directory, preferred_name, depth)
     return nil
 end
 
+local function sha256File(path)
+    local ok_sha2, sha2 = pcall(require, "ffi/sha2")
+    if not ok_sha2 or not sha2 then
+        ok_sha2, sha2 = pcall(require, "sha2")
+    end
+    if not ok_sha2 or not sha2 or type(sha2.sha256) ~= "function" then
+        return nil, "SHA-256 module is not available."
+    end
+    local file, open_err = io.open(path, "rb")
+    if not file then
+        return nil, open_err
+    end
+    local hasher = sha2.sha256()
+    while true do
+        local chunk = file:read(HASH_CHUNK_SIZE)
+        if not chunk then
+            break
+        end
+        hasher(chunk)
+    end
+    file:close()
+    return tostring(hasher()):lower()
+end
+
+local function verifyChecksum(archive_path, asset_name, checksums_url)
+    local code, body = httpGet(checksums_url)
+    if not code then
+        return nil, "Could not download checksums: " .. tostring(body)
+    end
+    if code ~= 200 then
+        return nil, "Could not download checksums: HTTP " .. tostring(code)
+    end
+    local expected = M.findExpectedSha256(body, asset_name)
+    if not expected then
+        return true, nil
+    end
+    local actual, hash_err = sha256File(archive_path)
+    if not actual then
+        return nil, "Could not verify checksum: " .. tostring(hash_err)
+    end
+    if actual ~= expected then
+        return nil, "Downloaded update package failed SHA-256 checksum verification."
+    end
+    return true, actual
+end
+
+local function writeInstalledSha256(plugin_path, sha256)
+    if type(sha256) ~= "string" or #sha256 ~= 64 or not sha256:match("^[%da-fA-F]+$") then
+        return
+    end
+    local path = tostring(plugin_path or ""):gsub("/+$", "") .. "/" .. INSTALLED_SHA256_FILE
+    local file = io.open(path, "wb")
+    if not file then
+        return
+    end
+    file:write(sha256:lower() .. "\n")
+    file:close()
+end
+
+function M.readInstalledSha256(plugin_path)
+    local path = tostring(plugin_path or ""):gsub("/+$", "") .. "/" .. INSTALLED_SHA256_FILE
+    local file = io.open(path, "rb")
+    if not file then
+        return nil
+    end
+    local content = file:read("*a")
+    file:close()
+    local trimmed = trim(content)
+    if #trimmed == 64 and trimmed:match("^[%da-fA-F]+$") then
+        return trimmed:lower()
+    end
+    return nil
+end
+
+function M.isInstalledReleaseUpToDate(plugin_path, release)
+    plugin_path = tostring(plugin_path or ""):gsub("/+$", "")
+    local checksums_asset = M.pickChecksumsAsset(release)
+    if not checksums_asset then
+        return true
+    end
+    local code, body = httpGet(checksums_asset.download_url)
+    if not code then
+        return nil, "Could not download checksums: " .. tostring(body)
+    end
+    if code ~= 200 then
+        return nil, "Could not download checksums: HTTP " .. tostring(code)
+    end
+
+    local file_entries = M.findExpectedFileSha256s(body)
+    if #file_entries > 0 then
+        for _, entry in ipairs(file_entries) do
+            local target_path = plugin_path .. "/" .. entry.path
+            if not isFile(target_path) then
+                return false
+            end
+            local actual, hash_err = sha256File(target_path)
+            if not actual then
+                return nil, "Could not verify checksum: " .. tostring(hash_err)
+            end
+            if actual ~= entry.sha256 then
+                return false
+            end
+        end
+        return true
+    end
+
+    local asset = M.pickAsset(release)
+    if not asset or asset.source or not asset.name then
+        return true
+    end
+    local expected_zip = M.findExpectedSha256(body, asset.name)
+    if not expected_zip then
+        return true
+    end
+    return M.readInstalledSha256(plugin_path) == expected_zip
+end
+
 function M.downloadAndInstall(plugin_path, release)
     plugin_path = tostring(plugin_path or ""):gsub("/+$", "")
     local asset = M.pickAsset(release)
@@ -294,6 +484,22 @@ function M.downloadAndInstall(plugin_path, release)
     if code ~= 200 then
         os.remove(archive)
         return nil, "Could not download the update: HTTP " .. tostring(code)
+    end
+
+    local installed_zip_sha
+    if not asset.source then
+        local checksums_asset = M.pickChecksumsAsset(release)
+        if checksums_asset then
+            local verified, verify_res = verifyChecksum(archive, asset.name, checksums_asset.download_url)
+            if not verified then
+                os.remove(archive)
+                return nil, verify_res
+            end
+            installed_zip_sha = verify_res
+        end
+        if not installed_zip_sha then
+            installed_zip_sha = sha256File(archive)
+        end
     end
 
     local parent_dir, dirname = plugin_path:match("^(.*)/([^/]+)$")
@@ -347,6 +553,7 @@ function M.downloadAndInstall(plugin_path, release)
         purge(staging)
         return nil, "Could not install the new version: " .. tostring(err)
     end
+    writeInstalledSha256(plugin_path, installed_zip_sha)
     purge(staging)
     if moved_old then
         purge(backup)

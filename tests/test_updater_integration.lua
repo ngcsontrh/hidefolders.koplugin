@@ -16,6 +16,9 @@ local module_names = {
     "socketutil",
     "json",
     "ffi/archiver",
+    "ffi/sha2",
+    "bit",
+    "logger",
     "gettext",
 }
 local previous_modules = {}
@@ -63,6 +66,11 @@ local function makeMetaLua(version)
 end
 
 local function installNetworkMocks()
+    mocks.installBase()
+    local sha2 = package.loaded["ffi/sha2"]
+    local valid_archive_body = "valid-archive"
+    local valid_checksum = sha2.sha256(valid_archive_body)
+
     local release_body = "release-json"
     local release = {
         tag_name = "v1.2.0",
@@ -73,6 +81,11 @@ local function installNetworkMocks()
                 name = "hidefolders.koplugin.zip",
                 url = "https://api.github.test/assets/123",
                 browser_download_url = "https://github.com/ngcsontrh/hidefolders.koplugin/releases/download/v1.2.0/hidefolders.koplugin.zip",
+            },
+            {
+                name = "SHA256SUMS.txt",
+                url = "https://api.github.test/assets/124",
+                browser_download_url = "https://github.com/ngcsontrh/hidefolders.koplugin/releases/download/v1.2.0/SHA256SUMS.txt",
             },
         },
         zipball_url = "https://api.github.com/repos/ngcsontrh/hidefolders.koplugin/zipball/v1.2.0",
@@ -148,7 +161,18 @@ local function installNetworkMocks()
         end
         if request.url == "https://release-assets.githubusercontent.com/hidefolders.koplugin.zip" then
             assert(request.headers["accept"] == nil, "GitHub API accept header should not be sent to redirect target")
-            request.sink("valid-archive")
+            request.sink(valid_archive_body)
+            request.sink(nil)
+            return 1, 200, {}, "HTTP/1.1 200 OK"
+        end
+        if request.url == "https://github.com/ngcsontrh/hidefolders.koplugin/releases/download/v1.2.0/SHA256SUMS.txt" then
+            assert(request.headers["accept"] == nil, "GitHub API accept header should not be sent to checksums download")
+            request.sink(nil)
+            return 1, 302, { location = "https://release-assets.githubusercontent.com/SHA256SUMS.txt" }, "HTTP/1.1 302 Found"
+        end
+        if request.url == "https://release-assets.githubusercontent.com/SHA256SUMS.txt" then
+            assert(request.headers["accept"] == nil, "GitHub API accept header should not be sent to redirect target")
+            request.sink(valid_checksum .. "  hidefolders.koplugin.zip\n")
             request.sink(nil)
             return 1, 200, {}, "HTTP/1.1 200 OK"
         end
@@ -254,12 +278,40 @@ local ok_all, err_all = pcall(function()
         assertNoLeftoverUpdateDirs()
     end)
 
+    check("SHA-256 checksum mismatch rejects update and preserves installed plugin", function()
+        local previous_main = readFile(plugin_path .. "/main.lua")
+        local previous_meta = readFile(plugin_path .. "/_meta.lua")
+        local wrong_checksum = string.rep("0", 64)
+        transport.request = function(request)
+            if request.url == "https://github.com/ngcsontrh/hidefolders.koplugin/releases/download/v1.2.0/SHA256SUMS.txt" then
+                request.sink(wrong_checksum .. "  hidefolders.koplugin.zip\n")
+                request.sink(nil)
+                return 1, 200, {}, "HTTP/1.1 200 OK"
+            end
+            return default_handler(request)
+        end
+
+        local installed, install_err = Updater.downloadAndInstall(plugin_path, latest_release)
+        assert(not installed, "mismatched checksum unexpectedly installed")
+        assert(install_err and install_err:find("SHA-256 checksum verification", 1, true), "missing checksum error")
+        assert(readFile(plugin_path .. "/main.lua") == previous_main, "old plugin entry was changed")
+        assert(readFile(plugin_path .. "/_meta.lua") == previous_meta, "old plugin metadata was changed")
+        assert(fs.attr(data_dir .. "/cache/hidefolders/hidefolders.koplugin.zip", "mode") == nil, "cached archive was not removed")
+        assertNoLeftoverUpdateDirs()
+    end)
+
     check("failed archive extraction preserves the installed plugin", function()
         local previous_main = readFile(plugin_path .. "/main.lua")
         local previous_meta = readFile(plugin_path .. "/_meta.lua")
+        local invalid_checksum = package.loaded["ffi/sha2"].sha256("invalid-archive")
         transport.request = function(request)
             if request.url == "https://github.com/ngcsontrh/hidefolders.koplugin/releases/download/v1.2.0/hidefolders.koplugin.zip" then
                 request.sink("invalid-archive")
+                request.sink(nil)
+                return 1, 200, {}, "HTTP/1.1 200 OK"
+            end
+            if request.url == "https://github.com/ngcsontrh/hidefolders.koplugin/releases/download/v1.2.0/SHA256SUMS.txt" then
+                request.sink(invalid_checksum .. "  hidefolders.koplugin.zip\n")
                 request.sink(nil)
                 return 1, 200, {}, "HTTP/1.1 200 OK"
             end
@@ -272,6 +324,57 @@ local ok_all, err_all = pcall(function()
         assert(install_err and install_err:find("Could not unpack", 1, true), "missing extraction error")
         assert(readFile(plugin_path .. "/main.lua") == previous_main, "old plugin entry was changed")
         assert(readFile(plugin_path .. "/_meta.lua") == previous_meta, "old plugin metadata was changed")
+        assertNoLeftoverUpdateDirs()
+    end)
+
+    check("same version with per-file SHA256SUMS detects modified file and updates", function()
+        local sha2 = package.loaded["ffi/sha2"]
+        local zip_sha = sha2.sha256("valid-archive")
+        local main_sha = sha2.sha256("-- updated plugin entry")
+        local meta_sha = sha2.sha256(makeMetaLua("1.2.0"))
+        local per_file_sums = table.concat({
+            zip_sha .. "  hidefolders.koplugin.zip",
+            main_sha .. "  hidefolders.koplugin/main.lua",
+            meta_sha .. "  hidefolders.koplugin/_meta.lua",
+        }, "\n") .. "\n"
+
+        writeFile(plugin_path .. "/main.lua", "-- older 1.2.0 build")
+        writeFile(plugin_path .. "/_meta.lua", makeMetaLua("1.2.0"))
+        transport.request = function(request)
+            if request.url == "https://github.com/ngcsontrh/hidefolders.koplugin/releases/download/v1.2.0/SHA256SUMS.txt" then
+                request.sink(per_file_sums)
+                request.sink(nil)
+                return 1, 200, {}, "HTTP/1.1 200 OK"
+            end
+            return default_handler(request)
+        end
+
+        local up_to_date, err = Updater.isInstalledReleaseUpToDate(plugin_path, latest_release)
+        assert(up_to_date == false, "expected mismatch for modified local file, got " .. tostring(up_to_date) .. " err=" .. tostring(err))
+
+        local installed, install_err = Updater.downloadAndInstall(plugin_path, latest_release)
+        assert(installed, "reinstall failed: " .. tostring(install_err))
+
+        local up_to_date_after, after_err = Updater.isInstalledReleaseUpToDate(plugin_path, latest_release)
+        assert(up_to_date_after == true, "expected up-to-date after reinstall, got " .. tostring(up_to_date_after) .. " err=" .. tostring(after_err))
+        assertNoLeftoverUpdateDirs()
+    end)
+
+    check("same version with legacy zip-only SHA256SUMS tracks .release_sha256", function()
+        local sha2 = package.loaded["ffi/sha2"]
+        local zip_sha = sha2.sha256("valid-archive")
+        transport.request = default_handler
+
+        writeFile(plugin_path .. "/.release_sha256", string.rep("a", 64) .. "\n")
+        assert(Updater.isInstalledReleaseUpToDate(plugin_path, latest_release) == false, "expected mismatch for stale .release_sha256")
+
+        os.remove(plugin_path .. "/.release_sha256")
+        assert(Updater.isInstalledReleaseUpToDate(plugin_path, latest_release) == false, "expected mismatch when .release_sha256 is missing")
+
+        local installed, install_err = Updater.downloadAndInstall(plugin_path, latest_release)
+        assert(installed, "legacy reinstall failed: " .. tostring(install_err))
+        assert(Updater.readInstalledSha256(plugin_path) == zip_sha, "expected .release_sha256 to match downloaded zip")
+        assert(Updater.isInstalledReleaseUpToDate(plugin_path, latest_release) == true, "expected up-to-date after legacy reinstall")
         assertNoLeftoverUpdateDirs()
     end)
 end)

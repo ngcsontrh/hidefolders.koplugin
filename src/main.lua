@@ -243,12 +243,17 @@ function HideFolders:checkForUpdate(is_background)
         UIManager:forceRePaint()
     end
     NetworkMgr:runWhenOnline(function()
-        local release, err = Updater.checkLatest()
-        self.update_checking = false
-        if progress then
-            UIManager:close(progress)
+        local function finishCheck()
+            self.update_checking = false
+            if progress then
+                UIManager:close(progress)
+                progress = nil
+            end
         end
+
+        local release, err = Updater.checkLatest()
         if not release then
+            finishCheck()
             if not is_background then
                 showInfo(T(_("Could not check for updates:\n%1"), tostring(err)), 4)
             end
@@ -258,24 +263,54 @@ function HideFolders:checkForUpdate(is_background)
         local current = Updater.readInstalledVersion(self.plugin_path) or "1.2.0"
         local comparison = Updater.compareVersions(current, release.tag)
         if comparison == nil then
+            finishCheck()
             if not is_background then
                 showInfo(T(_("Could not compare versions:\nCurrent: %1\nLatest: %2"), current, release.tag), 4)
             end
             return
         end
-        if comparison >= 0 then
+
+        local sha_mismatch = false
+        if comparison == 0 then
+            local matches, checksum_err = Updater.isInstalledReleaseUpToDate(self.plugin_path, release)
+            finishCheck()
+            if matches == nil then
+                if not is_background then
+                    showInfo(T(_("Could not verify release checksum:\n%1"), tostring(checksum_err)), 4)
+                end
+                return
+            end
+            if matches then
+                if not is_background then
+                    showInfo(T(_("Hide Folders is up to date.\nCurrent version: %1"), current), 3)
+                end
+                return
+            end
+            sha_mismatch = true
+        elseif comparison > 0 then
+            finishCheck()
             if not is_background then
                 showInfo(T(_("Hide Folders is up to date.\nCurrent version: %1"), current), 3)
             end
             return
+        else
+            finishCheck()
         end
 
         local notes = trim(release.body)
-        local text = T(
-            _("A new Hide Folders version is available:\nCurrent: %1\nLatest: %2"),
-            current,
-            release.tag
-        )
+        local text
+        if sha_mismatch then
+            text = T(
+                _("An updated build for Hide Folders %1 is available (SHA-256 differs from GitHub)."),
+                release.tag
+            )
+        else
+            text = T(
+                _("A new Hide Folders version is available:\nCurrent: %1\nLatest: %2"),
+                current,
+                release.tag
+            )
+        end
         if notes ~= "" then
             text = text .. "\n\n" .. notes
         end
