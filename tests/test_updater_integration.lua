@@ -1,7 +1,8 @@
 local mocks = dofile("tests/mocks.lua")
 local fs = mocks.createTempFS("hf_updater_integration")
 local data_dir = fs.base .. "/data"
-local plugin_path = fs.base .. "/plugins/hidefolders.koplugin"
+local plugins_dir = fs.base .. "/plugins"
+local plugin_path = plugins_dir .. "/hidefolders.koplugin"
 
 local module_names = {
     "libs/libkoreader-lfs",
@@ -9,11 +10,13 @@ local module_names = {
     "util",
     "ffi/util",
     "socket.http",
+    "ssl.https",
     "socket",
     "socket.url",
     "socketutil",
     "json",
     "ffi/archiver",
+    "gettext",
 }
 local previous_modules = {}
 for _, name in ipairs(module_names) do
@@ -47,6 +50,18 @@ local function parentPath(path)
     return path:match("^(.*)/[^/]+$")
 end
 
+local function assertNoLeftoverUpdateDirs()
+    assert(fs.attr(plugins_dir .. "/.hidefolders.koplugin.old", "mode") == nil, "backup directory was not removed")
+    local lfs = package.loaded["libs/libkoreader-lfs"]
+    for entry in lfs.dir(plugins_dir) do
+        assert(not entry:match("^%.hidefolders%-update%-staging%-"), "leftover staging directory: " .. entry)
+    end
+end
+
+local function makeMetaLua(version)
+    return 'local _ = require("gettext")\nreturn { fullname = _("Hide Folders"), description = _("Test"), version = "' .. version .. '" }\n'
+end
+
 local function installNetworkMocks()
     local release_body = "release-json"
     local release = {
@@ -57,12 +72,13 @@ local function installNetworkMocks()
             {
                 name = "hidefolders.koplugin.zip",
                 url = "https://api.github.test/assets/123",
-                browser_download_url = "https://downloads.github.test/hidefolders.zip",
+                browser_download_url = "https://github.com/ngcsontrh/hidefolders.koplugin/releases/download/v1.2.0/hidefolders.koplugin.zip",
             },
         },
-        zipball_url = "https://api.github.test/zipball",
+        zipball_url = "https://api.github.com/repos/ngcsontrh/hidefolders.koplugin/zipball/v1.2.0",
     }
 
+    package.loaded["gettext"] = function(s) return s end
     package.loaded["json"] = {
         decode = function(body)
             assert(body == release_body, "unexpected GitHub API response body")
@@ -70,29 +86,46 @@ local function installNetworkMocks()
         end,
     }
 
-    package.loaded["socketutil"] = {
+    local timeout_active = false
+    local function assertTimeoutSet(sink_name)
+        assert(timeout_active, "socketutil:set_timeout must be called before " .. sink_name)
+    end
+
+    local socketutil = {
         LARGE_BLOCK_TIMEOUT = 10,
-        LARGE_TOTAL_TIMEOUT = 20,
-        FILE_BLOCK_TIMEOUT = 10,
-        FILE_TOTAL_TIMEOUT = 20,
-        set_timeout = function() end,
-        reset_timeout = function() end,
+        LARGE_TOTAL_TIMEOUT = 30,
+        FILE_BLOCK_TIMEOUT = 15,
+        FILE_TOTAL_TIMEOUT = 60,
+        set_timeout = function()
+            timeout_active = true
+        end,
+        reset_timeout = function()
+            timeout_active = false
+        end,
         table_sink = function(chunks)
+            assertTimeoutSet("table_sink")
             return function(chunk)
-                chunks[#chunks + 1] = chunk
+                if chunk then
+                    chunks[#chunks + 1] = chunk
+                end
                 return 1
             end
         end,
         file_sink = function(file)
+            assertTimeoutSet("file_sink")
             return function(chunk)
-                file:write(chunk)
-                return 1
+                if not chunk then
+                    file:close()
+                    return 1
+                end
+                return file:write(chunk)
             end
         end,
     }
+    package.loaded["socketutil"] = socketutil
     package.loaded["socket"] = {
         skip = function(skip_count, ...)
-            return select(skip_count, ...)
+            return select(skip_count + 1, ...)
         end,
     }
     package.loaded["socket.url"] = {
@@ -101,20 +134,37 @@ local function installNetworkMocks()
         end,
     }
 
-    local archive_body = "valid-archive"
+    local default_handler = function(request)
+        if request.url == "https://api.github.com/repos/ngcsontrh/hidefolders.koplugin/releases/latest" then
+            assert(request.headers["accept"] == "application/vnd.github+json", "missing GitHub API accept header")
+            request.sink(release_body)
+            request.sink(nil)
+            return 1, 200, {}, "HTTP/1.1 200 OK"
+        end
+        if request.url == "https://github.com/ngcsontrh/hidefolders.koplugin/releases/download/v1.2.0/hidefolders.koplugin.zip" then
+            assert(request.headers["accept"] == nil, "GitHub API accept header should not be sent to asset downloads")
+            request.sink(nil)
+            return 1, 302, { location = "https://release-assets.githubusercontent.com/hidefolders.koplugin.zip" }, "HTTP/1.1 302 Found"
+        end
+        if request.url == "https://release-assets.githubusercontent.com/hidefolders.koplugin.zip" then
+            assert(request.headers["accept"] == nil, "GitHub API accept header should not be sent to redirect target")
+            request.sink("valid-archive")
+            request.sink(nil)
+            return 1, 200, {}, "HTTP/1.1 200 OK"
+        end
+        request.sink(nil)
+        return 1, 404, {}, "HTTP/1.1 404 Not Found"
+    end
+
+    local transport = {
+        request = default_handler,
+    }
     package.loaded["socket.http"] = {
-        request = function(request)
-            if request.url == "https://api.github.com/repos/ngcsontrh/hidefolders.koplugin/releases/latest" then
-                request.sink(release_body)
-                return 200, {}, "OK"
-            end
-            if request.url == "https://downloads.github.test/hidefolders.zip" then
-                request.sink(archive_body)
-                return 200, {}, "OK"
-            end
-            return 404, {}, "Not Found"
+        request = function()
+            error("socket.http should not be used for https:// URLs")
         end,
     }
+    package.loaded["ssl.https"] = transport
 
     local archive_entries = {
         ["valid-archive"] = {
@@ -124,7 +174,7 @@ local function installNetworkMocks()
             },
             {
                 path = "hidefolders.koplugin/_meta.lua",
-                content = 'return { version = "1.2.0" }\n',
+                content = makeMetaLua("1.2.0"),
             },
         },
     }
@@ -169,7 +219,7 @@ local function installNetworkMocks()
             end,
         },
     }
-    return release
+    return release, transport, default_handler
 end
 
 local function restoreModules()
@@ -183,9 +233,9 @@ local ok_all, err_all = pcall(function()
     fs.install(data_dir)
     fs.makePath(plugin_path)
     writeFile(plugin_path .. "/main.lua", "-- old plugin entry")
-    writeFile(plugin_path .. "/_meta.lua", 'return { version = "1.1.0" }\n')
+    writeFile(plugin_path .. "/_meta.lua", makeMetaLua("1.1.0"))
 
-    local release = installNetworkMocks()
+    local _, transport, default_handler = installNetworkMocks()
     package.loaded["hidefolders_updater"] = nil
     local Updater = require("hidefolders_updater")
     local latest_release
@@ -201,18 +251,20 @@ local ok_all, err_all = pcall(function()
         assert(installed, "downloadAndInstall failed: " .. tostring(install_err))
         assert(readFile(plugin_path .. "/main.lua") == "-- updated plugin entry")
         assert(Updater.readInstalledVersion(plugin_path) == "1.2.0")
-        assert(fs.attr(plugin_path .. "/.hidefolders.koplugin.old", "mode") == nil, "backup directory was not removed")
+        assertNoLeftoverUpdateDirs()
     end)
 
     check("failed archive extraction preserves the installed plugin", function()
         local previous_main = readFile(plugin_path .. "/main.lua")
         local previous_meta = readFile(plugin_path .. "/_meta.lua")
-        package.loaded["socket.http"].request = function(request)
-            if request.url == "https://downloads.github.test/hidefolders.zip" then
+        transport.request = function(request)
+            if request.url == "https://github.com/ngcsontrh/hidefolders.koplugin/releases/download/v1.2.0/hidefolders.koplugin.zip" then
                 request.sink("invalid-archive")
-                return 200, {}, "OK"
+                request.sink(nil)
+                return 1, 200, {}, "HTTP/1.1 200 OK"
             end
-            return 404, {}, "Not Found"
+            request.sink(nil)
+            return 1, 404, {}, "HTTP/1.1 404 Not Found"
         end
 
         local installed, install_err = Updater.downloadAndInstall(plugin_path, latest_release)
@@ -220,6 +272,7 @@ local ok_all, err_all = pcall(function()
         assert(install_err and install_err:find("Could not unpack", 1, true), "missing extraction error")
         assert(readFile(plugin_path .. "/main.lua") == previous_main, "old plugin entry was changed")
         assert(readFile(plugin_path .. "/_meta.lua") == previous_meta, "old plugin metadata was changed")
+        assertNoLeftoverUpdateDirs()
     end)
 end)
 

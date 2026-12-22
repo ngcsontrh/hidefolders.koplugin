@@ -22,9 +22,12 @@ local function fakeHash(s)
     if ok_bit and bit then
         bxor, band, rshift = bit.bxor, bit.band, bit.rshift
     else
-        bxor = function(a, b) return a ~ b end
-        band = function(a, b) return a & b end
-        rshift = function(a, b) return a >> b end
+        local ops = assert(load([[
+            return function(a, b) return a ~ b end,
+                   function(a, b) return a & b end,
+                   function(a, b) return a >> b end
+        ]]))
+        bxor, band, rshift = ops()
     end
     for i = 1, #s do
         local b = string.byte(s, i)
@@ -37,7 +40,9 @@ local function fakeHash(s)
         h7 = band(bxor(h7 * 13 + b + h6, rshift(h8, 19)), 0xffffffff)
         h8 = band(bxor(h8 * 11 + b + h7, rshift(h1, 23)), 0xffffffff)
     end
-    return string.format("%08x%08x%08x%08x%08x%08x%08x%08x", h1, h2, h3, h4, h5, h6, h7, h8)
+    return string.format("%08x%08x%08x%08x%08x%08x%08x%08x",
+        h1 % 0x100000000, h2 % 0x100000000, h3 % 0x100000000, h4 % 0x100000000,
+        h5 % 0x100000000, h6 % 0x100000000, h7 % 0x100000000, h8 % 0x100000000)
 end
 
 function M.installBase()

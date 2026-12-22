@@ -73,17 +73,20 @@ function M.pickAsset(release)
 end
 
 local function httpGet(url, outfile)
-    local http = require("socket.http")
     local socket = require("socket")
     local socket_url = require("socket.url")
     local socketutil = require("socketutil")
-    local headers = {
-        ["user-agent"] = "HideFolders-KOReader",
-        accept = "application/vnd.github+json",
-        ["x-github-api-version"] = "2022-11-28",
-    }
 
     for _ = 0, MAX_REDIRECTS do
+        local transport = url:match("^https://") and require("ssl.https") or require("socket.http")
+        local headers = {
+            ["user-agent"] = "HideFolders-KOReader",
+        }
+        if not outfile and url:sub(1, #API_ROOT) == API_ROOT then
+            headers.accept = "application/vnd.github+json"
+            headers["x-github-api-version"] = "2022-11-28"
+        end
+
         local body = {}
         local sink
         local handle
@@ -93,21 +96,21 @@ local function httpGet(url, outfile)
             if not handle then
                 return nil, "Could not create the download file: " .. tostring(open_err)
             end
-            sink = socketutil.file_sink(handle)
             socketutil:set_timeout(socketutil.FILE_BLOCK_TIMEOUT, socketutil.FILE_TOTAL_TIMEOUT)
+            sink = socketutil.file_sink(handle)
         else
-            sink = socketutil.table_sink(body)
             socketutil:set_timeout(socketutil.LARGE_BLOCK_TIMEOUT, socketutil.LARGE_TOTAL_TIMEOUT)
+            sink = socketutil.table_sink(body)
         end
 
-        local code, response_headers, status = socket.skip(1, http.request{
+        local code, response_headers, status = socket.skip(1, transport.request{
             url = url,
             method = "GET",
             headers = headers,
             sink = sink,
             redirect = false,
         })
-        if handle then
+        if handle and io.type(handle) == "file" then
             handle:close()
         end
         socketutil:reset_timeout()
@@ -265,6 +268,7 @@ local function findPluginRoot(directory, preferred_name, depth)
 end
 
 function M.downloadAndInstall(plugin_path, release)
+    plugin_path = tostring(plugin_path or ""):gsub("/+$", "")
     local asset = M.pickAsset(release)
     if not asset then
         return nil, "No .zip file was found in this release."
@@ -351,7 +355,7 @@ function M.downloadAndInstall(plugin_path, release)
 end
 
 function M.readInstalledVersion(plugin_path)
-    local file = plugin_path .. "/_meta.lua"
+    local file = tostring(plugin_path or ""):gsub("/+$", "") .. "/_meta.lua"
     local ok, meta = pcall(dofile, file)
     if ok and type(meta) == "table" and type(meta.version) == "string" then
         return meta.version
