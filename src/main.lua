@@ -3,6 +3,7 @@ local ConfirmBox = require("ui/widget/confirmbox")
 local DataStorage = require("datastorage")
 local Device = require("device")
 local Dispatcher = require("dispatcher")
+local DocumentRegistry = require("document/documentregistry")
 local InfoMessage = require("ui/widget/infomessage")
 local InputDialog = require("ui/widget/inputdialog")
 local LuaSettings = require("luasettings")
@@ -84,11 +85,16 @@ function HideFolders:init()
     self.settings = LuaSettings:open(self.settings_path)
     self.vault = Vault:new()
     self.hidden_menu = nil
+    self.hidden_contents_menu = nil
     self.active_job = nil
     self.plugin_path = self:getPluginPath()
     self.update_checking = false
     self.auto_update_check = function()
         self:checkForUpdate(true)
+    end
+
+    if not (self.ui and self.ui.document) then
+        self.vault:cleanupAllPreviews()
     end
 
     self:onDispatcherRegisterActions()
@@ -129,12 +135,27 @@ function HideFolders:onFlushSettings()
     end
 end
 
+function HideFolders:onCloseDocument()
+    local doc_file = self.ui and self.ui.document and self.ui.document.file
+    if doc_file and self.vault and self.vault:isPreviewPath(doc_file) then
+        pcall(function()
+            local ReadHistory = require("readhistory")
+            ReadHistory:removeItemByPath(doc_file)
+        end)
+        self.vault:cleanupPreviewFile(doc_file)
+    end
+end
+
 function HideFolders:onCloseWidget()
     if self.auto_update_check then
         UIManager:unschedule(self.auto_update_check)
     end
     if self.active_job_stop then
         self.active_job_stop()
+    end
+    if self.hidden_contents_menu then
+        UIManager:close(self.hidden_contents_menu)
+        self.hidden_contents_menu = nil
     end
     if self.hidden_menu then
         UIManager:close(self.hidden_menu)
@@ -234,7 +255,7 @@ function HideFolders:checkForUpdate(is_background)
             return
         end
 
-        local current = Updater.readInstalledVersion(self.plugin_path) or "1.1.0"
+        local current = Updater.readInstalledVersion(self.plugin_path) or "1.2.0"
         local comparison = Updater.compareVersions(current, release.tag)
         if comparison == nil then
             if not is_background then
@@ -687,6 +708,32 @@ function HideFolders:startHideJob(norm)
     })
 end
 
+local function getParentRelDir(rel_dir)
+    if type(rel_dir) ~= "string" or rel_dir == "" then
+        return ""
+    end
+    local parent = rel_dir:match("^(.*)/[^/]+$")
+    return parent or ""
+end
+
+local function invokeMenuSelect(menu, item)
+    if not item or item.select_enabled == false then
+        return true
+    end
+    if item.select_enabled_func and not item.select_enabled_func() then
+        return true
+    end
+    menu:onMenuChoice(item)
+    return true
+end
+
+local function invokeMenuHold(_menu, item)
+    if item and type(item.hold_callback) == "function" then
+        item.hold_callback()
+    end
+    return true
+end
+
 function HideFolders:buildHiddenFolderItems()
     local folders, list_err = self.vault:listHiddenFolders()
     if list_err then
@@ -704,6 +751,9 @@ function HideFolders:buildHiddenFolderItems()
             ),
             mandatory = formatTimestamp(entry.hidden_at),
             callback = function()
+                self:showHiddenFolderContentsMenu(entry, "")
+            end,
+            hold_callback = function()
                 self:showFolderActionsDialog(entry)
             end,
         }
@@ -740,19 +790,203 @@ function HideFolders:showHiddenFoldersMenu()
     local menu
     menu = Menu:new{
         title = T(_("Hidden Folders (%1)"), #items),
+        subtitle = _("Tap to browse · Hold to restore or delete"),
         item_table = items,
         is_borderless = true,
         is_popout = false,
         title_bar_fm_style = true,
         width = Screen:getWidth(),
         height = Screen:getHeight(),
+        onMenuSelect = invokeMenuSelect,
+        onMenuHold = invokeMenuHold,
         close_callback = function()
-            UIManager:close(menu)
-            self.hidden_menu = nil
+            if self.hidden_menu == menu then
+                self.hidden_menu = nil
+            end
         end,
     }
     self.hidden_menu = menu
     UIManager:show(menu)
+end
+
+function HideFolders:buildHiddenFolderContentItems(entry, rel_dir)
+    local cur = rel_dir or ""
+    local listing = Vault.listManifestDirectory(entry, cur)
+    local items = {}
+
+    if cur ~= "" then
+        local parent_rel = getParentRelDir(cur)
+        items[#items + 1] = {
+            text = "..",
+            mandatory = _("Up"),
+            callback = function()
+                self:showHiddenFolderContentsMenu(entry, parent_rel)
+            end,
+        }
+    end
+
+    for _i, dir in ipairs(listing.dirs) do
+        items[#items + 1] = {
+            text = dir.name .. "/",
+            mandatory = T(_("%1 files"), dir.file_count),
+            callback = function()
+                self:showHiddenFolderContentsMenu(entry, dir.rel_path)
+            end,
+        }
+    end
+
+    for _i, file_entry in ipairs(listing.files) do
+        items[#items + 1] = {
+            text = file_entry.name,
+            mandatory = formatSize(file_entry.size),
+            callback = function()
+                self:openHiddenFile(entry, file_entry)
+            end,
+            hold_callback = function()
+                self:showFileActionsDialog(entry, file_entry)
+            end,
+        }
+    end
+
+    return items, listing
+end
+
+function HideFolders:showHiddenFolderContentsMenu(entry, rel_dir)
+    local cur = rel_dir or ""
+    local items, listing = self:buildHiddenFolderContentItems(entry, cur)
+    if cur == "" and #listing.dirs == 0 and #listing.files == 0 then
+        showInfo(_("This hidden folder is empty."), 2)
+        return
+    end
+
+    local folder_name = entry.name or entry.id
+    local title
+    if cur == "" then
+        title = T(_("%1 (%2 files)"), folder_name, entry.file_count or 0)
+    else
+        title = folder_name .. "/" .. cur
+    end
+    local subtitle = _("Tap file to read · Hold file for details")
+    local paths = cur == "" and { entry.id } or { entry.id, cur }
+
+    if self.hidden_contents_menu then
+        self.hidden_contents_menu._hf_entry = entry
+        self.hidden_contents_menu._hf_rel_dir = cur
+        self.hidden_contents_menu.paths = paths
+        self.hidden_contents_menu:switchItemTable(title, items, nil, nil, subtitle)
+        return
+    end
+
+    local menu
+    menu = Menu:new{
+        title = title,
+        subtitle = subtitle,
+        item_table = items,
+        is_borderless = true,
+        is_popout = false,
+        title_bar_fm_style = true,
+        width = Screen:getWidth(),
+        height = Screen:getHeight(),
+        onMenuSelect = invokeMenuSelect,
+        onMenuHold = invokeMenuHold,
+        onReturn = function(self_menu)
+            local active_dir = self_menu._hf_rel_dir or ""
+            local active_entry = self_menu._hf_entry or entry
+            if active_dir ~= "" then
+                self:showHiddenFolderContentsMenu(active_entry, getParentRelDir(active_dir))
+            else
+                self_menu:onCloseAllMenus()
+            end
+        end,
+        close_callback = function()
+            if self.hidden_contents_menu == menu then
+                self.hidden_contents_menu = nil
+            end
+        end,
+    }
+    menu._hf_entry = entry
+    menu._hf_rel_dir = cur
+    menu.paths = paths
+    if menu.page_return_arrow then
+        menu.page_return_arrow:showHide(true)
+        menu.page_return_arrow:enableDisable(true)
+    end
+    self.hidden_contents_menu = menu
+    UIManager:show(menu)
+end
+
+function HideFolders:showFileActionsDialog(entry, file_entry)
+    local dialog
+    dialog = ButtonDialog:new{
+        title = T(
+            _("File: %1\nPath: %2\nSize: %3\nModified: %4"),
+            file_entry.name or "",
+            file_entry.rel_path or "",
+            formatSize(file_entry.size or 0),
+            formatTimestamp(file_entry.mtime)
+        ),
+        buttons = {
+            {
+                {
+                    text = _("Open"),
+                    callback = function()
+                        UIManager:close(dialog)
+                        self:openHiddenFile(entry, file_entry)
+                    end,
+                },
+            },
+            {
+                {
+                    text = _("Cancel"),
+                    callback = function()
+                        UIManager:close(dialog)
+                    end,
+                },
+            },
+        },
+    }
+    UIManager:show(dialog)
+end
+
+function HideFolders:openHiddenFile(entry, file_entry)
+    if self:isBusy() then
+        return
+    end
+    local file_name = file_entry.name or file_entry.rel_path or ""
+    local job, start_err = self.vault:startExtractFile(entry.id, file_entry)
+    if not job then
+        showInfo(T(_("Failed to open file:\n%1"), tostring(start_err)))
+        return
+    end
+
+    self:runJob(job, {
+        action_text = T(_("Opening \"%1\"..."), file_name),
+        stop_text = _("Stop opening this file?"),
+        on_cancel = function()
+            showInfo(_("Opening cancelled."), 2)
+        end,
+        on_error = function(err)
+            showInfo(T(_("Failed to open file:\n%1"), tostring(err)))
+        end,
+        on_done = function(done_job)
+            local preview_path = done_job.result
+            if not DocumentRegistry:hasProvider(preview_path) then
+                self.vault:cleanupPreviewFile(preview_path)
+                showInfo(T(_("KOReader cannot open \"%1\"."), file_name), 3)
+                return
+            end
+            if self.hidden_contents_menu then
+                UIManager:close(self.hidden_contents_menu)
+                self.hidden_contents_menu = nil
+            end
+            if self.hidden_menu then
+                UIManager:close(self.hidden_menu)
+                self.hidden_menu = nil
+            end
+            local ReaderUI = require("apps/reader/readerui")
+            ReaderUI:showReader(preview_path)
+        end,
+    })
 end
 
 function HideFolders:showFolderActionsDialog(entry)

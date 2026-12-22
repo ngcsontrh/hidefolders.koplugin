@@ -12,6 +12,7 @@ Vault.__index = Vault
 local KEY_FILENAME = ".key"
 local MANIFEST_FILENAME = "manifest.bin"
 local BLOBS_DIRNAME = "blobs"
+local PREVIEW_DIRNAME = ".preview"
 
 local function readFileAll(path)
     local f, err = io.open(path, "rb")
@@ -560,6 +561,7 @@ function Vault:startRestore(folder_id, target_path_override)
     function job.fileDone() end
 
     function job.finalize(self_job)
+        vault:cleanupFolderPreviews(folder_id)
         local ok_del, del_err = vault:purgeDir(entry_dir)
         if not ok_del then
             logger.warn("hidefolders: restored folder, but failed to clean vault entry:", entry_dir, del_err)
@@ -587,10 +589,230 @@ function Vault:restoreFolder(folder_id, target_path_override)
     return job.result, job.manifest
 end
 
+function Vault:getPreviewDir()
+    return self.vault_dir .. "/" .. PREVIEW_DIRNAME
+end
+
+function Vault:isPreviewPath(path)
+    local norm = Vault.normalizePath(path)
+    if norm == "" then
+        return false
+    end
+    return isSameOrDescendant(norm, self:getPreviewDir())
+end
+
+function Vault:getPreviewFilePath(folder_id, file_entry)
+    if not isValidFolderId(folder_id) then
+        return nil, "Invalid hidden folder ID"
+    end
+    if type(file_entry) ~= "table" or not isValidFolderId(file_entry.blob_id) then
+        return nil, "Invalid file entry"
+    end
+    if type(file_entry.rel_path) ~= "string" or file_entry.rel_path == "" or file_entry.rel_path:find("..", 1, true) then
+        return nil, "Invalid file path in manifest"
+    end
+    local basename = select(2, Vault.splitParentAndName(file_entry.rel_path))
+    if not basename or basename == "" or basename == "/" or basename == "." or basename == ".." then
+        return nil, "Invalid file name in manifest"
+    end
+    local entry_preview_dir = self:getPreviewDir() .. "/" .. folder_id .. "/" .. file_entry.blob_id
+    return entry_preview_dir .. "/" .. basename, entry_preview_dir
+end
+
+local function normalizeRelDir(rel_dir)
+    if type(rel_dir) ~= "string" then
+        return ""
+    end
+    local norm = rel_dir:gsub("\\", "/"):gsub("/+", "/")
+    norm = norm:gsub("^/+", ""):gsub("/+$", "")
+    return norm
+end
+
+local function sortByNameCI(a, b)
+    local la = (a.name or ""):lower()
+    local lb = (b.name or ""):lower()
+    if la ~= lb then
+        return la < lb
+    end
+    return (a.name or "") < (b.name or "")
+end
+
+function Vault.listManifestDirectory(manifest, rel_dir)
+    local cur = normalizeRelDir(rel_dir)
+    local prefix = cur == "" and "" or (cur .. "/")
+    local dir_map = {}
+    local dirs = {}
+    local files = {}
+
+    local function ensureDir(child_name)
+        if not child_name or child_name == "" or dir_map[child_name] then
+            return
+        end
+        local child_rel = prefix == "" and child_name or (prefix .. child_name)
+        local item = {
+            name = child_name,
+            rel_path = child_rel,
+            file_count = 0,
+        }
+        dir_map[child_name] = item
+        dirs[#dirs + 1] = item
+    end
+
+    for _i, d in ipairs((manifest and manifest.dirs) or {}) do
+        if type(d) == "string" then
+            local nd = normalizeRelDir(d)
+            if nd ~= "" and (prefix == "" or nd:sub(1, #prefix) == prefix) then
+                local rest = prefix == "" and nd or nd:sub(#prefix + 1)
+                if rest ~= "" then
+                    local child = rest:match("^([^/]+)")
+                    ensureDir(child)
+                end
+            end
+        end
+    end
+
+    for _i, f in ipairs((manifest and manifest.files) or {}) do
+        if type(f) == "table" and type(f.rel_path) == "string" then
+            local nf = normalizeRelDir(f.rel_path)
+            if nf ~= "" and (prefix == "" or nf:sub(1, #prefix) == prefix) then
+                local rest = prefix == "" and nf or nf:sub(#prefix + 1)
+                if rest ~= "" then
+                    local child, tail = rest:match("^([^/]+)/(.*)$")
+                    if child and tail then
+                        ensureDir(child)
+                        dir_map[child].file_count = dir_map[child].file_count + 1
+                    else
+                        files[#files + 1] = {
+                            name = rest,
+                            rel_path = f.rel_path,
+                            blob_id = f.blob_id,
+                            size = f.size,
+                            checksum = f.checksum,
+                            mtime = f.mtime,
+                        }
+                    end
+                end
+            end
+        end
+    end
+
+    table.sort(dirs, sortByNameCI)
+    table.sort(files, sortByNameCI)
+    return {
+        dirs = dirs,
+        files = files,
+    }
+end
+
+function Vault:startExtractFile(folder_id, file_entry)
+    local ok_init, init_err = self:ensureInitialized()
+    if not ok_init then
+        return nil, init_err
+    end
+
+    local dst_path, entry_preview_dir = self:getPreviewFilePath(folder_id, file_entry)
+    if not dst_path then
+        return nil, entry_preview_dir
+    end
+
+    local blob_path = self.vault_dir .. "/" .. folder_id .. "/" .. BLOBS_DIRNAME .. "/" .. file_entry.blob_id
+    if lfs.attributes(blob_path, "mode") ~= "file" then
+        return nil, "Encrypted file blob not found"
+    end
+
+    local ok_mk, mk_err = util.makePath(entry_preview_dir)
+    if not ok_mk then
+        return nil, "Cannot create preview directory: " .. tostring(mk_err)
+    end
+
+    local vault = self
+    local basename = select(2, Vault.splitParentAndName(file_entry.rel_path))
+    local job = newJob{
+        kind = "preview",
+        name = basename,
+        files = { file_entry },
+        bytes_total = tonumber(file_entry.size) or 0,
+    }
+
+    function job.openFile(_self, entry)
+        return crypto.openDecryptJob(blob_path, dst_path, vault.key, entry.checksum)
+    end
+
+    function job.fileDone() end
+
+    function job.finalize(self_job)
+        self_job.result = dst_path
+        return true
+    end
+
+    function job.cleanup(_self)
+        vault:purgeDir(entry_preview_dir)
+    end
+
+    return job
+end
+
+function Vault:extractFileForPreview(folder_id, file_entry)
+    local job, err = self:startExtractFile(folder_id, file_entry)
+    if not job then
+        return nil, err
+    end
+    local ok, run_err = runJobToEnd(job)
+    if not ok then
+        return nil, run_err
+    end
+    return job.result
+end
+
+function Vault:cleanupPreviewFile(file_path)
+    local norm = Vault.normalizePath(file_path)
+    if not self:isPreviewPath(norm) then
+        return false
+    end
+    local preview_root = self:getPreviewDir()
+    if norm == preview_root then
+        return false
+    end
+    local entry_preview_dir = Vault.splitParentAndName(norm)
+    if entry_preview_dir and entry_preview_dir ~= preview_root and isSameOrDescendant(entry_preview_dir, preview_root) then
+        self:purgeDir(entry_preview_dir)
+        local folder_preview_dir = Vault.splitParentAndName(entry_preview_dir)
+        if folder_preview_dir and folder_preview_dir ~= preview_root and isSameOrDescendant(folder_preview_dir, preview_root) then
+            pcall(lfs.rmdir, folder_preview_dir)
+        end
+        pcall(lfs.rmdir, preview_root)
+        return true
+    end
+    os.remove(norm)
+    return true
+end
+
+function Vault:cleanupFolderPreviews(folder_id)
+    if not isValidFolderId(folder_id) then
+        return false
+    end
+    local folder_preview_dir = self:getPreviewDir() .. "/" .. folder_id
+    if lfs.symlinkattributes(folder_preview_dir, "mode") then
+        local ok = self:purgeDir(folder_preview_dir)
+        pcall(lfs.rmdir, self:getPreviewDir())
+        return ok
+    end
+    return true
+end
+
+function Vault:cleanupAllPreviews()
+    local preview_root = self:getPreviewDir()
+    if lfs.symlinkattributes(preview_root, "mode") then
+        return self:purgeDir(preview_root)
+    end
+    return true
+end
+
 function Vault:deleteHiddenFolder(folder_id)
     if not isValidFolderId(folder_id) then
         return false, "Invalid hidden folder ID"
     end
+    self:cleanupFolderPreviews(folder_id)
     local entry_dir = self.vault_dir .. "/" .. folder_id
     if lfs.attributes(entry_dir, "mode") ~= "directory" then
         return false, "Hidden folder entry not found"
