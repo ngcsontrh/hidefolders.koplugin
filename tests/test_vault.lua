@@ -381,6 +381,64 @@ local ok_all, err_all = pcall(function()
         assert(vault:deleteHiddenFolder(lm.id))
         assert(vault:deleteHiddenFolder(fm.id))
     end)
+
+    check("copyFileToFolder and moveFileToFolder work for standalone files, cross-folder, and same-folder subfolders", function()
+        local f_a_dir = fs.base .. "/books/vault_a"
+        local f_b_dir = fs.base .. "/books/vault_b"
+        local s_file = fs.base .. "/books/solo.txt"
+        fs.makePath(f_a_dir .. "/sub1")
+        fs.makePath(f_b_dir)
+        writeFile(f_a_dir .. "/existing.txt", "EXISTING IN A")
+        writeFile(s_file, "SOLO CONTENT 123")
+
+        local ma = assert(vault:hideFolder(f_a_dir))
+        local mb = assert(vault:hideFolder(f_b_dir))
+        local ms = assert(vault:hideFile(s_file))
+
+        local targets = assert(vault:listTargetFolders())
+        assert(#targets == 3, "Expected 3 folder targets (vault_a/, vault_a/sub1/, vault_b/), got " .. #targets)
+
+        -- Copy standalone file into vault_a/sub1
+        local copied, ma_after = vault:copyFileToFolder(ms.id, ms.files[1].blob_id, ma.id, "sub1")
+        assert(copied and ma_after.file_count == 2, "Expected copy into vault_a/sub1 to succeed")
+        assert(copied.rel_path == "sub1/solo.txt", "Unexpected rel_path: " .. tostring(copied.rel_path))
+        assert(#vault:listHiddenFolders() == 3, "Copy must keep original standalone file")
+
+        -- Copying again to same target returns TARGET_EXISTS
+        local dup, dup_err, dup_path = vault:copyFileToFolder(ms.id, ms.files[1].blob_id, ma.id, "sub1")
+        assert(dup == nil and dup_err == "TARGET_EXISTS" and dup_path == "sub1/solo.txt")
+
+        -- Move standalone file into vault_b/
+        local moved, mb_after = vault:moveFileToFolder(ms.id, ms.files[1].blob_id, mb.id, "")
+        assert(moved and mb_after.file_count == 1, "Expected move into vault_b to succeed")
+        assert(moved.rel_path == "solo.txt")
+        assert(#vault:listHiddenFolders() == 2, "Move of standalone file must remove standalone entry")
+
+        -- Same-folder move: vault_a/existing.txt -> vault_a/sub1/existing.txt
+        local existing_entry = assert(vault:readManifest(ma.id)).files[1]
+        if existing_entry.rel_path ~= "existing.txt" then
+            existing_entry = assert(vault:readManifest(ma.id)).files[2]
+        end
+        local same_err_res, same_err = vault:moveFileToFolder(ma.id, existing_entry.blob_id, ma.id, "")
+        assert(same_err_res == nil and same_err == "SAME_LOCATION", "Expected SAME_LOCATION")
+
+        local moved_sub, ma_sub = vault:moveFileToFolder(ma.id, existing_entry.blob_id, ma.id, "sub1")
+        assert(moved_sub and moved_sub.rel_path == "sub1/existing.txt", "Same-folder move failed")
+        assert(ma_sub.file_count == 2, "Same-folder move must preserve file_count")
+
+        -- Verify decrypted content of both moved files via restore
+        local rest_a = fs.base .. "/restored_vault_a"
+        local rest_b = fs.base .. "/restored_vault_b"
+        assert(vault:restoreFolder(ma.id, rest_a) == rest_a)
+        assert(vault:restoreFolder(mb.id, rest_b) == rest_b)
+        assert(readFile(rest_a .. "/sub1/solo.txt") == "SOLO CONTENT 123")
+        assert(readFile(rest_a .. "/sub1/existing.txt") == "EXISTING IN A")
+        assert(fs.attr(rest_a .. "/existing.txt", "mode") == nil, "Original path in vault_a should be gone")
+        assert(readFile(rest_b .. "/solo.txt") == "SOLO CONTENT 123")
+
+        fs.purgeDir(rest_a)
+        fs.purgeDir(rest_b)
+    end)
 end)
 
 fs.cleanup()

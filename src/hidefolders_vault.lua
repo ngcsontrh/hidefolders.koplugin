@@ -907,4 +907,259 @@ function Vault:deleteHiddenFolder(folder_id)
     return self:purgeDir(entry_dir)
 end
 
+local COPY_CHUNK_SIZE = 65536
+
+local function copyFileStream(src_path, dst_path)
+    local fin, in_err = io.open(src_path, "rb")
+    if not fin then
+        return false, in_err
+    end
+    local tmp = dst_path .. ".tmp"
+    local fout, out_err = io.open(tmp, "wb")
+    if not fout then
+        fin:close()
+        return false, out_err
+    end
+    while true do
+        local chunk = fin:read(COPY_CHUNK_SIZE)
+        if not chunk then
+            break
+        end
+        local ok_w, w_err = fout:write(chunk)
+        if not ok_w then
+            fin:close()
+            fout:close()
+            os.remove(tmp)
+            return false, w_err
+        end
+    end
+    fin:close()
+    local ok_c, c_err = fout:close()
+    if not ok_c then
+        os.remove(tmp)
+        return false, c_err
+    end
+    os.remove(dst_path)
+    local ok_ren, ren_err = os.rename(tmp, dst_path)
+    if not ok_ren then
+        os.remove(tmp)
+        return false, ren_err
+    end
+    return true
+end
+
+local function findFileInManifest(manifest, blob_id)
+    for i, f in ipairs((manifest and manifest.files) or {}) do
+        if f.blob_id == blob_id then
+            return f, i
+        end
+    end
+    return nil, nil
+end
+
+local function recomputeManifestTotals(manifest)
+    local files = manifest.files or {}
+    local dirs = manifest.dirs or {}
+    local total = 0
+    for _i, f in ipairs(files) do
+        total = total + (tonumber(f.size) or 0)
+    end
+    manifest.file_count = #files
+    manifest.dir_count = #dirs
+    manifest.total_size = total
+end
+
+function Vault:listTargetFolders()
+    local entries, err = self:listHiddenFolders()
+    if err then
+        return {}, err
+    end
+    local targets = {}
+    for _i, entry in ipairs(entries) do
+        if entry.entry_type == "folder" then
+            local folder_name = entry.name or entry.id
+            targets[#targets + 1] = {
+                folder_id = entry.id,
+                folder_name = folder_name,
+                rel_dir = "",
+                display_path = folder_name .. "/",
+            }
+            local seen = { [""] = true }
+            local subdirs = {}
+            for _j, d in ipairs(entry.dirs or {}) do
+                if type(d) == "string" then
+                    local nd = normalizeRelDir(d)
+                    if nd ~= "" and not seen[nd] then
+                        seen[nd] = true
+                        subdirs[#subdirs + 1] = nd
+                    end
+                end
+            end
+            table.sort(subdirs, function(a, b)
+                return a:lower() < b:lower()
+            end)
+            for _j, nd in ipairs(subdirs) do
+                targets[#targets + 1] = {
+                    folder_id = entry.id,
+                    folder_name = folder_name,
+                    rel_dir = nd,
+                    display_path = folder_name .. "/" .. nd .. "/",
+                }
+            end
+        end
+    end
+    return targets, nil
+end
+
+function Vault:copyFileToFolder(src_entry_id, src_blob_id, dst_folder_id, dst_rel_dir)
+    if not isValidFolderId(src_entry_id) or not isValidFolderId(src_blob_id) or not isValidFolderId(dst_folder_id) then
+        return nil, "Invalid vault identifier"
+    end
+    local src_manifest, src_err = self:readManifest(src_entry_id)
+    if not src_manifest then
+        return nil, src_err
+    end
+    local dst_manifest, dst_err = self:readManifest(dst_folder_id)
+    if not dst_manifest then
+        return nil, dst_err
+    end
+    if dst_manifest.entry_type ~= "folder" then
+        return nil, "Destination must be a folder in the vault"
+    end
+    local src_file = findFileInManifest(src_manifest, src_blob_id)
+    if not src_file then
+        return nil, "Source file not found in manifest"
+    end
+
+    local norm_dir = normalizeRelDir(dst_rel_dir or "")
+    if norm_dir:find("..", 1, true) then
+        return nil, "Invalid destination folder path"
+    end
+
+    local basename = select(2, Vault.splitParentAndName(src_file.rel_path))
+    if not basename or basename == "" or basename == "/" or basename == "." or basename == ".." then
+        return nil, "Invalid source file name"
+    end
+
+    local target_rel_path = norm_dir == "" and basename or (norm_dir .. "/" .. basename)
+    dst_manifest.files = dst_manifest.files or {}
+    dst_manifest.dirs = dst_manifest.dirs or {}
+
+    for _i, existing in ipairs(dst_manifest.files) do
+        if normalizeRelDir(existing.rel_path) == target_rel_path then
+            return nil, "TARGET_EXISTS", target_rel_path
+        end
+    end
+
+    local src_blob_path = self.vault_dir .. "/" .. src_entry_id .. "/" .. BLOBS_DIRNAME .. "/" .. src_blob_id
+    if lfs.attributes(src_blob_path, "mode") ~= "file" then
+        return nil, "Encrypted source blob not found"
+    end
+
+    local dst_entry_dir = self.vault_dir .. "/" .. dst_folder_id
+    local dst_blobs_dir = dst_entry_dir .. "/" .. BLOBS_DIRNAME
+    local ok_mk, mk_err = util.makePath(dst_blobs_dir)
+    if not ok_mk then
+        return nil, "Cannot create destination blobs directory: " .. tostring(mk_err)
+    end
+
+    local new_blob_id = crypto.uuid4()
+    local dst_blob_path = dst_blobs_dir .. "/" .. new_blob_id
+    local ok_cp, cp_err = copyFileStream(src_blob_path, dst_blob_path)
+    if not ok_cp then
+        return nil, "Failed to copy encrypted blob: " .. tostring(cp_err)
+    end
+
+    if norm_dir ~= "" then
+        local seen_dirs = {}
+        for _i, d in ipairs(dst_manifest.dirs) do
+            seen_dirs[normalizeRelDir(d)] = true
+        end
+        local acc = ""
+        for part in norm_dir:gmatch("[^/]+") do
+            acc = acc == "" and part or (acc .. "/" .. part)
+            if not seen_dirs[acc] then
+                seen_dirs[acc] = true
+                dst_manifest.dirs[#dst_manifest.dirs + 1] = acc
+            end
+        end
+    end
+
+    local new_file_entry = {
+        rel_path = target_rel_path,
+        blob_id = new_blob_id,
+        size = src_file.size,
+        checksum = src_file.checksum,
+        mtime = src_file.mtime,
+    }
+    dst_manifest.files[#dst_manifest.files + 1] = new_file_entry
+    recomputeManifestTotals(dst_manifest)
+
+    local ok_w, w_err = self:writeManifest(dst_entry_dir, dst_manifest)
+    if not ok_w then
+        os.remove(dst_blob_path)
+        return nil, w_err
+    end
+
+    return new_file_entry, dst_manifest
+end
+
+function Vault:moveFileToFolder(src_entry_id, src_blob_id, dst_folder_id, dst_rel_dir)
+    if not isValidFolderId(src_entry_id) or not isValidFolderId(src_blob_id) or not isValidFolderId(dst_folder_id) then
+        return nil, "Invalid vault identifier"
+    end
+    local src_manifest, src_err = self:readManifest(src_entry_id)
+    if not src_manifest then
+        return nil, src_err
+    end
+    local src_file = findFileInManifest(src_manifest, src_blob_id)
+    if not src_file then
+        return nil, "Source file not found in manifest"
+    end
+
+    local norm_dst_dir = normalizeRelDir(dst_rel_dir or "")
+    local src_parent = normalizeRelDir((src_file.rel_path:match("^(.*)/[^/]+$")) or "")
+    if src_entry_id == dst_folder_id and src_parent == norm_dst_dir then
+        return nil, "SAME_LOCATION"
+    end
+
+    local new_file_entry, dst_manifest, conflict = self:copyFileToFolder(src_entry_id, src_blob_id, dst_folder_id, norm_dst_dir)
+    if not new_file_entry then
+        return nil, dst_manifest, conflict
+    end
+
+    if src_manifest.entry_type == "file" then
+        local ok_del, del_err = self:deleteHiddenFolder(src_entry_id)
+        if not ok_del then
+            logger.warn("hidefolders: copied file into folder, but failed to remove original standalone entry:", src_entry_id, del_err)
+        end
+        return new_file_entry, dst_manifest
+    end
+
+    -- Re-read source manifest so same-folder moves preserve the newly added entry
+    local fresh_src, fresh_err = self:readManifest(src_entry_id)
+    if not fresh_src then
+        logger.err("hidefolders: failed to reload source manifest after move:", src_entry_id, fresh_err)
+        return new_file_entry, dst_manifest
+    end
+    local _removed, idx = findFileInManifest(fresh_src, src_blob_id)
+    if idx then
+        table.remove(fresh_src.files, idx)
+        recomputeManifestTotals(fresh_src)
+        local src_entry_dir = self.vault_dir .. "/" .. src_entry_id
+        local ok_w, w_err = self:writeManifest(src_entry_dir, fresh_src)
+        if ok_w then
+            local preview_path = self:getPreviewFilePath(src_entry_id, src_file)
+            if preview_path then
+                self:cleanupPreviewFile(preview_path)
+            end
+            os.remove(src_entry_dir .. "/" .. BLOBS_DIRNAME .. "/" .. src_blob_id)
+        else
+            logger.err("hidefolders: failed to update source manifest after move:", src_entry_id, w_err)
+        end
+    end
+
+    return new_file_entry, (src_entry_id == dst_folder_id) and fresh_src or dst_manifest
+end
+
 return Vault

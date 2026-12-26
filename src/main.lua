@@ -69,13 +69,13 @@ function HideFolders:onDispatcherRegisterActions()
     Dispatcher:registerAction("hidefolders_view", {
         category = "none",
         event = "HideFoldersView",
-        title = _("Hide Folders: view hidden folders"),
+        title = _("Hide Folders: view vault"),
         general = true,
     })
 end
 
 function HideFolders:onHideFoldersView()
-    self:withPinCheck(_("Enter PIN to view hidden folders"), function()
+    self:withPinCheck(_("Enter PIN to view vault"), function()
         self:showHiddenFoldersMenu()
     end)
     return true
@@ -493,9 +493,9 @@ function HideFolders:addToMainMenu(menu_items)
         sorting_hint = "more_tools",
         sub_item_table = {
             {
-                text = _("View hidden folders"),
+                text = _("View vault"),
                 callback = function()
-                    self:withPinCheck(_("Enter PIN to view hidden folders"), function()
+                    self:withPinCheck(_("Enter PIN to view vault"), function()
                         self:showHiddenFoldersMenu()
                     end)
                 end,
@@ -914,9 +914,9 @@ function HideFolders:refreshHiddenFoldersMenu()
         showInfo(T(_("Error reading vault:\n%1"), tostring(list_err)))
         return
     end
-    self.hidden_menu:switchItemTable(T(_("Hidden Folders (%1)"), #items), items)
+    self.hidden_menu:switchItemTable(T(_("Vault (%1)"), #items), items)
     if #items == 0 then
-        showInfo(_("No hidden items."), 2)
+        showInfo(_("Vault is empty."), 2)
     end
 end
 
@@ -927,13 +927,13 @@ function HideFolders:showHiddenFoldersMenu()
         return
     end
     if #items == 0 then
-        showInfo(_("No hidden items."))
+        showInfo(_("Vault is empty."))
         return
     end
 
     local menu
     menu = Menu:new{
-        title = T(_("Hidden Folders (%1)"), #items),
+        title = T(_("Vault (%1)"), #items),
         subtitle = _("Tap to open or browse · Hold to restore or delete"),
         item_table = items,
         is_borderless = true,
@@ -1059,6 +1059,103 @@ function HideFolders:showHiddenFolderContentsMenu(entry, rel_dir)
     UIManager:show(menu)
 end
 
+function HideFolders:transferHiddenFile(src_entry, src_file, target, mode)
+    if self:isBusy() then
+        return
+    end
+    local is_move = mode == "move"
+    local file_name = src_file.name or select(2, Vault.splitParentAndName(src_file.rel_path or "")) or ""
+    local ok_res, err_or_manifest, conflict
+    if is_move then
+        ok_res, err_or_manifest, conflict = self.vault:moveFileToFolder(src_entry.id, src_file.blob_id, target.folder_id, target.rel_dir)
+    else
+        ok_res, err_or_manifest, conflict = self.vault:copyFileToFolder(src_entry.id, src_file.blob_id, target.folder_id, target.rel_dir)
+    end
+
+    if not ok_res then
+        if err_or_manifest == "TARGET_EXISTS" then
+            showInfo(T(_("A file already exists at \"%1\" in \"%2\"."), tostring(conflict), target.display_path), 4)
+        elseif err_or_manifest == "SAME_LOCATION" then
+            showInfo(_("File is already in that folder."), 2)
+        else
+            showInfo(T(
+                is_move and _("Failed to move file:\n%1") or _("Failed to copy file:\n%1"),
+                tostring(err_or_manifest)
+            ), 4)
+        end
+        return
+    end
+
+    self:refreshHiddenFoldersMenu()
+    if self.hidden_contents_menu and self.hidden_contents_menu._hf_entry then
+        local active_id = self.hidden_contents_menu._hf_entry.id
+        local active_dir = self.hidden_contents_menu._hf_rel_dir or ""
+        local refreshed = self.vault:readManifest(active_id)
+        if refreshed then
+            self:showHiddenFolderContentsMenu(refreshed, active_dir)
+        else
+            UIManager:close(self.hidden_contents_menu)
+            self.hidden_contents_menu = nil
+        end
+    end
+
+    showInfo(T(
+        is_move and _("Moved \"%1\" to \"%2\".") or _("Copied \"%1\" to \"%2\"."),
+        file_name,
+        target.display_path
+    ), 2)
+end
+
+function HideFolders:openVaultFolderPicker(src_entry, src_file, mode)
+    local targets, list_err = self.vault:listTargetFolders()
+    if list_err then
+        showInfo(T(_("Error reading vault:\n%1"), tostring(list_err)))
+        return
+    end
+    local is_move = mode == "move"
+    local src_parent = (src_file.rel_path and src_file.rel_path:match("^(.*)/[^/]+$")) or ""
+    local items = {}
+    local picker_menu
+    for _i, target in ipairs(targets) do
+        local is_same = (src_entry.id == target.folder_id and src_parent == target.rel_dir)
+        if not (is_move and is_same) then
+            items[#items + 1] = {
+                text = target.display_path,
+                callback = function()
+                    if picker_menu then
+                        UIManager:close(picker_menu)
+                        picker_menu = nil
+                    end
+                    self:transferHiddenFile(src_entry, src_file, target, mode)
+                end,
+            }
+        end
+    end
+    if #items == 0 then
+        showInfo(
+            is_move
+                and _("No other folders in vault. Hide a folder first.")
+                or _("No folders in vault. Hide a folder first."),
+            3
+        )
+        return
+    end
+
+    local file_name = src_file.name or select(2, Vault.splitParentAndName(src_file.rel_path or "")) or ""
+    picker_menu = Menu:new{
+        title = T(is_move and _("Move \"%1\" to…") or _("Copy \"%1\" to…"), file_name),
+        subtitle = _("Tap a destination folder"),
+        item_table = items,
+        is_borderless = true,
+        is_popout = false,
+        title_bar_fm_style = true,
+        width = Screen:getWidth(),
+        height = Screen:getHeight(),
+        onMenuSelect = invokeMenuSelect,
+    }
+    UIManager:show(picker_menu)
+end
+
 function HideFolders:showFileActionsDialog(entry, file_entry)
     local dialog
     dialog = ButtonDialog:new{
@@ -1076,6 +1173,22 @@ function HideFolders:showFileActionsDialog(entry, file_entry)
                     callback = function()
                         UIManager:close(dialog)
                         self:openHiddenFile(entry, file_entry)
+                    end,
+                },
+            },
+            {
+                {
+                    text = _("Move to folder…"),
+                    callback = function()
+                        UIManager:close(dialog)
+                        self:openVaultFolderPicker(entry, file_entry, "move")
+                    end,
+                },
+                {
+                    text = _("Copy to folder…"),
+                    callback = function()
+                        UIManager:close(dialog)
+                        self:openVaultFolderPicker(entry, file_entry, "copy")
                     end,
                 },
             },
@@ -1169,6 +1282,22 @@ function HideFolders:showFolderActionsDialog(entry)
                     callback = function()
                         UIManager:close(dialog)
                         self:openHiddenFile(entry, file_entry)
+                    end,
+                },
+            }
+            buttons[#buttons + 1] = {
+                {
+                    text = _("Move to folder…"),
+                    callback = function()
+                        UIManager:close(dialog)
+                        self:openVaultFolderPicker(entry, file_entry, "move")
+                    end,
+                },
+                {
+                    text = _("Copy to folder…"),
+                    callback = function()
+                        UIManager:close(dialog)
+                        self:openVaultFolderPicker(entry, file_entry, "copy")
                     end,
                 },
             }
