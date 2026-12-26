@@ -464,6 +464,44 @@ local ok_all, err_all = pcall(function()
         assert(idsOf(Vault.sortEntries(sample(), { sort_by = "name_asc", folders_first = true })) == "3,1,2,4", "folders_first + name_asc mismatch")
         assert(idsOf(Vault.sortEntries(sample(), { sort_by = "hidden_at_desc", folders_first = true })) == "1,3,2,4", "folders_first + hidden_at_desc mismatch")
     end)
+
+    check(".sdr sidecar directories are bundled with hidden files, restored, and hidden from vault browser", function()
+        local book_dir = fs.base .. "/books/sdr_test"
+        fs.makePath(book_dir .. "/novel.sdr")
+        fs.makePath(book_dir .. "/folder_with_sdr/chapter.sdr")
+        writeFile(book_dir .. "/novel.epub", "NOVEL CONTENT")
+        writeFile(book_dir .. "/novel.sdr/metadata.epub.lua", "return { page = 42 }")
+        writeFile(book_dir .. "/folder_with_sdr/chapter.epub", "CHAPTER CONTENT")
+        writeFile(book_dir .. "/folder_with_sdr/chapter.sdr/metadata.epub.lua", "return { page = 7 }")
+
+        -- Hide single file with paired .sdr
+        local fm = assert(vault:hideFile(book_dir .. "/novel.epub"))
+        assert(fs.attr(book_dir .. "/novel.epub", "mode") == nil, "Book file should be removed")
+        assert(fs.attr(book_dir .. "/novel.sdr", "mode") == nil, "Paired .sdr dir should be removed")
+        assert(fm.sidecar_dir == "novel.sdr", "Expected sidecar_dir recorded in manifest")
+        assert(Vault.getPrimaryFile(fm).rel_path == "novel.epub", "Primary file must be novel.epub")
+
+        -- Restore to alternate filename remaps .sdr directory name
+        local alt_book = fs.base .. "/books/sdr_restored/moved_novel.epub"
+        assert(vault:restoreFolder(fm.id, alt_book) == alt_book)
+        assert(readFile(alt_book) == "NOVEL CONTENT")
+        assert(readFile(fs.base .. "/books/sdr_restored/moved_novel.sdr/metadata.epub.lua") == "return { page = 42 }")
+
+        -- Hide folder containing .sdr: browser and target list must hide .sdr
+        local dm = assert(vault:hideFolder(book_dir .. "/folder_with_sdr"))
+        local listing = Vault.listManifestDirectory(dm, "")
+        assert(#listing.dirs == 0, "Expected .sdr dir hidden from listManifestDirectory, got " .. #listing.dirs)
+        assert(#listing.files == 1 and listing.files[1].name == "chapter.epub")
+
+        local targets = vault:listTargetFolders()
+        for _i, t in ipairs(targets) do
+            assert(not t.display_path:find("%.sdr"), "listTargetFolders must hide .sdr dirs: " .. t.display_path)
+        end
+
+        assert(vault:deleteHiddenFolder(dm.id))
+        fs.purgeDir(book_dir)
+        fs.purgeDir(fs.base .. "/books/sdr_restored")
+    end)
 end)
 
 fs.cleanup()

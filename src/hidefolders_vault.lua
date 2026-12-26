@@ -355,6 +355,44 @@ local function runJobToEnd(job)
     end
 end
 
+local function isSidecarDirName(name)
+    return type(name) == "string" and name:sub(-4) == ".sdr"
+end
+
+local function hasSidecarSegment(rel_path)
+    if type(rel_path) ~= "string" then
+        return false
+    end
+    for seg in rel_path:gmatch("[^/]+") do
+        if isSidecarDirName(seg) then
+            return true
+        end
+    end
+    return false
+end
+
+local function getDocSidecarDir(doc_path)
+    if type(doc_path) ~= "string" or doc_path == "" then
+        return nil
+    end
+    local base = doc_path:match("(.*)%.") or doc_path
+    return base .. ".sdr"
+end
+
+function Vault.getPrimaryFile(manifest)
+    if type(manifest) ~= "table" or type(manifest.files) ~= "table" then
+        return nil
+    end
+    if manifest.entry_type == "file" then
+        for _i, f in ipairs(manifest.files) do
+            if f.rel_path == manifest.name then
+                return f
+            end
+        end
+    end
+    return manifest.files[1]
+end
+
 function Vault:startHide(target_path)
     local ok_init, init_err = self:ensureInitialized()
     if not ok_init then
@@ -382,6 +420,38 @@ function Vault:startHide(target_path)
     local files = {}
     local bytes_total = 0
     local skipped_symlinks = 0
+    local sidecar_abs = nil
+    local sidecar_name = nil
+
+    local function walk(abs_dir, rel_dir)
+        for entry in lfs.dir(abs_dir) do
+            if entry ~= "." and entry ~= ".." then
+                local abs_child = abs_dir .. "/" .. entry
+                local rel_child = rel_dir == "" and entry or (rel_dir .. "/" .. entry)
+                local child_attr = lfs.symlinkattributes(abs_child)
+                if not child_attr then
+                    return false, "Cannot inspect: " .. rel_child
+                elseif child_attr.mode == "link" then
+                    skipped_symlinks = skipped_symlinks + 1
+                    logger.warn("hidefolders: skipping symlink:", abs_child)
+                elseif child_attr.mode == "directory" then
+                    dirs[#dirs + 1] = rel_child
+                    local ok_sub, sub_err = walk(abs_child, rel_child)
+                    if not ok_sub then
+                        return false, sub_err
+                    end
+                elseif child_attr.mode == "file" then
+                    bytes_total = bytes_total + (tonumber(child_attr.size) or 0)
+                    files[#files + 1] = {
+                        abs_path = abs_child,
+                        rel_path = rel_child,
+                        mtime = child_attr.modification or 0,
+                    }
+                end
+            end
+        end
+        return true
+    end
 
     if is_file then
         bytes_total = tonumber(attr.size) or 0
@@ -390,37 +460,17 @@ function Vault:startHide(target_path)
             rel_path = entry_name,
             mtime = attr.modification or 0,
         }
-    else
-        local function walk(abs_dir, rel_dir)
-            for entry in lfs.dir(abs_dir) do
-                if entry ~= "." and entry ~= ".." then
-                    local abs_child = abs_dir .. "/" .. entry
-                    local rel_child = rel_dir == "" and entry or (rel_dir .. "/" .. entry)
-                    local child_attr = lfs.symlinkattributes(abs_child)
-                    if not child_attr then
-                        return false, "Cannot inspect: " .. rel_child
-                    elseif child_attr.mode == "link" then
-                        skipped_symlinks = skipped_symlinks + 1
-                        logger.warn("hidefolders: skipping symlink:", abs_child)
-                    elseif child_attr.mode == "directory" then
-                        dirs[#dirs + 1] = rel_child
-                        local ok_sub, sub_err = walk(abs_child, rel_child)
-                        if not ok_sub then
-                            return false, sub_err
-                        end
-                    elseif child_attr.mode == "file" then
-                        bytes_total = bytes_total + (tonumber(child_attr.size) or 0)
-                        files[#files + 1] = {
-                            abs_path = abs_child,
-                            rel_path = rel_child,
-                            mtime = child_attr.modification or 0,
-                        }
-                    end
-                end
+        local candidate_sdr = getDocSidecarDir(norm_path)
+        if candidate_sdr and lfs.symlinkattributes(candidate_sdr, "mode") == "directory" and not self:isProtectedPath(candidate_sdr) then
+            sidecar_abs = candidate_sdr
+            sidecar_name = select(2, Vault.splitParentAndName(candidate_sdr))
+            dirs[#dirs + 1] = sidecar_name
+            local ok_sdr, sdr_err = walk(candidate_sdr, sidecar_name)
+            if not ok_sdr then
+                return nil, sdr_err
             end
-            return true
         end
-
+    else
         local ok_walk, walk_err = walk(norm_path, "")
         if not ok_walk then
             return nil, walk_err
@@ -472,6 +522,7 @@ function Vault:startHide(target_path)
             id = entry_id,
             name = entry_name,
             original_path = norm_path,
+            sidecar_dir = sidecar_name,
             hidden_at = os.time(),
             file_count = #out_files,
             dir_count = #dirs,
@@ -488,6 +539,12 @@ function Vault:startHide(target_path)
         local ok_del, del_err
         if is_file then
             ok_del, del_err = os.remove(norm_path)
+            if ok_del and sidecar_abs then
+                local ok_sdr_del, sdr_del_err = vault:purgeDir(sidecar_abs)
+                if not ok_sdr_del then
+                    logger.warn("hidefolders: hid file, but failed to remove sidecar dir:", sidecar_abs, sdr_del_err)
+                end
+            end
         else
             ok_del, del_err = vault:purgeDir(norm_path)
         end
@@ -646,8 +703,10 @@ function Vault:startRestore(folder_id, target_path_override)
     end
 
     local files = manifest.files or {}
+    local sidecar_dest = nil
+    local sidecar_existed = false
     if is_file then
-        if #files ~= 1 then
+        if #files < 1 then
             return nil, "Corrupted file entry in manifest"
         end
         local parent_dir = Vault.splitParentAndName(dest_root)
@@ -656,6 +715,10 @@ function Vault:startRestore(folder_id, target_path_override)
             if not ok_p then
                 return nil, "Cannot create restore parent folder: " .. tostring(p_err)
             end
+        end
+        if manifest.sidecar_dir and manifest.sidecar_dir ~= "" then
+            sidecar_dest = getDocSidecarDir(dest_root)
+            sidecar_existed = sidecar_dest ~= nil and lfs.symlinkattributes(sidecar_dest, "mode") ~= nil
         end
     else
         local ok_root, root_err = util.makePath(dest_root)
@@ -702,7 +765,17 @@ function Vault:startRestore(folder_id, target_path_override)
     }
 
     function job.openFile(_self, entry)
-        local dst_path = is_file and dest_root or (dest_root .. "/" .. entry.rel_path)
+        local dst_path
+        if is_file then
+            local sdr_prefix = manifest.sidecar_dir and (manifest.sidecar_dir .. "/")
+            if sdr_prefix and sidecar_dest and entry.rel_path:sub(1, #sdr_prefix) == sdr_prefix then
+                dst_path = sidecar_dest .. "/" .. entry.rel_path:sub(#sdr_prefix + 1)
+            else
+                dst_path = dest_root
+            end
+        else
+            dst_path = dest_root .. "/" .. entry.rel_path
+        end
         local parent_dir = Vault.splitParentAndName(dst_path)
         if lfs.attributes(parent_dir, "mode") ~= "directory" then
             local ok_p, p_err = util.makePath(parent_dir)
@@ -728,6 +801,9 @@ function Vault:startRestore(folder_id, target_path_override)
     function job.cleanup(_self)
         if is_file then
             os.remove(dest_root)
+            if sidecar_dest and not sidecar_existed then
+                vault:purgeDir(sidecar_dest)
+            end
         else
             vault:purgeDir(dest_root)
         end
@@ -804,8 +880,8 @@ function Vault.listManifestDirectory(manifest, rel_dir)
     local files = {}
 
     local function ensureDir(child_name)
-        if not child_name or child_name == "" or dir_map[child_name] then
-            return
+        if not child_name or child_name == "" or isSidecarDirName(child_name) or dir_map[child_name] then
+            return false
         end
         local child_rel = prefix == "" and child_name or (prefix .. child_name)
         local item = {
@@ -815,6 +891,7 @@ function Vault.listManifestDirectory(manifest, rel_dir)
         }
         dir_map[child_name] = item
         dirs[#dirs + 1] = item
+        return true
     end
 
     for _i, d in ipairs((manifest and manifest.dirs) or {}) do
@@ -838,8 +915,12 @@ function Vault.listManifestDirectory(manifest, rel_dir)
                 if rest ~= "" then
                     local child, tail = rest:match("^([^/]+)/(.*)$")
                     if child and tail then
-                        ensureDir(child)
-                        dir_map[child].file_count = dir_map[child].file_count + 1
+                        if not isSidecarDirName(child) then
+                            ensureDir(child)
+                            if dir_map[child] then
+                                dir_map[child].file_count = dir_map[child].file_count + 1
+                            end
+                        end
                     else
                         files[#files + 1] = {
                             name = rest,
@@ -1061,7 +1142,7 @@ function Vault:listTargetFolders()
             for _j, d in ipairs(entry.dirs or {}) do
                 if type(d) == "string" then
                     local nd = normalizeRelDir(d)
-                    if nd ~= "" and not seen[nd] then
+                    if nd ~= "" and not seen[nd] and not hasSidecarSegment(nd) then
                         seen[nd] = true
                         subdirs[#subdirs + 1] = nd
                     end

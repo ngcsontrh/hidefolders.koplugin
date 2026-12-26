@@ -943,7 +943,7 @@ function HideFolders:buildHiddenFolderItems()
     local items = {}
     for _i, entry in ipairs(folders) do
         if entry.entry_type == "file" then
-            local file_entry = entry.files and entry.files[1]
+            local file_entry = Vault.getPrimaryFile(entry)
             items[#items + 1] = {
                 text = T(
                     _("%1  (file, %2)"),
@@ -1352,7 +1352,7 @@ function HideFolders:showFolderActionsDialog(entry)
             formatTimestamp(entry.hidden_at),
             entry.id or ""
         )
-        local file_entry = entry.files and entry.files[1]
+        local file_entry = Vault.getPrimaryFile(entry)
         if file_entry then
             buttons[#buttons + 1] = {
                 {
