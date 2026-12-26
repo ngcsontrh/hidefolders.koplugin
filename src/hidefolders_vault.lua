@@ -227,6 +227,39 @@ function Vault:readManifest(folder_id)
     return manifest
 end
 
+function Vault:migrateManifests()
+    local ok_init, init_err = self:ensureInitialized()
+    if not ok_init then
+        return 0, 0, init_err
+    end
+
+    local migrated = 0
+    local failed = 0
+    for entry in lfs.dir(self.vault_dir) do
+        if entry ~= "." and entry ~= ".." and entry ~= KEY_FILENAME and isValidFolderId(entry) then
+            local entry_dir = self.vault_dir .. "/" .. entry
+            if lfs.attributes(entry_dir, "mode") == "directory" then
+                local manifest, err = self:readManifest(entry)
+                if not manifest then
+                    failed = failed + 1
+                    logger.warn("hidefolders: skipping unreadable manifest during migration:", entry, err)
+                elseif manifest.entry_type ~= "file" and manifest.entry_type ~= "folder" then
+                    manifest.entry_type = "folder"
+                    local ok_w, w_err = self:writeManifest(entry_dir, manifest)
+                    if ok_w then
+                        migrated = migrated + 1
+                    else
+                        failed = failed + 1
+                        logger.err("hidefolders: failed to migrate manifest:", entry, w_err)
+                    end
+                end
+            end
+        end
+    end
+
+    return migrated, failed
+end
+
 local Job = {}
 Job.__index = Job
 
@@ -322,63 +355,80 @@ local function runJobToEnd(job)
     end
 end
 
-function Vault:startHide(folder_path)
+function Vault:startHide(target_path)
     local ok_init, init_err = self:ensureInitialized()
     if not ok_init then
         return nil, init_err
     end
 
-    local norm_path = Vault.normalizePath(folder_path)
+    local norm_path = Vault.normalizePath(target_path)
     if self:isProtectedPath(norm_path) then
-        return nil, "This folder is protected and cannot be hidden"
+        return nil, "This item is protected and cannot be hidden"
     end
-    if lfs.attributes(norm_path, "mode") ~= "directory" then
-        return nil, "Selected path is not a valid folder"
+    local attr = lfs.symlinkattributes(norm_path)
+    if not attr then
+        return nil, "Selected path is not a valid file or folder"
+    end
+    if attr.mode == "link" then
+        return nil, "Symbolic links cannot be hidden"
+    end
+    if attr.mode ~= "directory" and attr.mode ~= "file" then
+        return nil, "Selected path is not a valid file or folder"
     end
 
+    local is_file = attr.mode == "file"
+    local entry_name = select(2, Vault.splitParentAndName(norm_path))
     local dirs = {}
     local files = {}
     local bytes_total = 0
     local skipped_symlinks = 0
 
-    local function walk(abs_dir, rel_dir)
-        for entry in lfs.dir(abs_dir) do
-            if entry ~= "." and entry ~= ".." then
-                local abs_child = abs_dir .. "/" .. entry
-                local rel_child = rel_dir == "" and entry or (rel_dir .. "/" .. entry)
-                local attr = lfs.symlinkattributes(abs_child)
-                if not attr then
-                    return false, "Cannot inspect: " .. rel_child
-                elseif attr.mode == "link" then
-                    skipped_symlinks = skipped_symlinks + 1
-                    logger.warn("hidefolders: skipping symlink:", abs_child)
-                elseif attr.mode == "directory" then
-                    dirs[#dirs + 1] = rel_child
-                    local ok_sub, sub_err = walk(abs_child, rel_child)
-                    if not ok_sub then
-                        return false, sub_err
+    if is_file then
+        bytes_total = tonumber(attr.size) or 0
+        files[1] = {
+            abs_path = norm_path,
+            rel_path = entry_name,
+            mtime = attr.modification or 0,
+        }
+    else
+        local function walk(abs_dir, rel_dir)
+            for entry in lfs.dir(abs_dir) do
+                if entry ~= "." and entry ~= ".." then
+                    local abs_child = abs_dir .. "/" .. entry
+                    local rel_child = rel_dir == "" and entry or (rel_dir .. "/" .. entry)
+                    local child_attr = lfs.symlinkattributes(abs_child)
+                    if not child_attr then
+                        return false, "Cannot inspect: " .. rel_child
+                    elseif child_attr.mode == "link" then
+                        skipped_symlinks = skipped_symlinks + 1
+                        logger.warn("hidefolders: skipping symlink:", abs_child)
+                    elseif child_attr.mode == "directory" then
+                        dirs[#dirs + 1] = rel_child
+                        local ok_sub, sub_err = walk(abs_child, rel_child)
+                        if not ok_sub then
+                            return false, sub_err
+                        end
+                    elseif child_attr.mode == "file" then
+                        bytes_total = bytes_total + (tonumber(child_attr.size) or 0)
+                        files[#files + 1] = {
+                            abs_path = abs_child,
+                            rel_path = rel_child,
+                            mtime = child_attr.modification or 0,
+                        }
                     end
-                elseif attr.mode == "file" then
-                    bytes_total = bytes_total + (tonumber(attr.size) or 0)
-                    files[#files + 1] = {
-                        abs_path = abs_child,
-                        rel_path = rel_child,
-                        mtime = attr.modification or 0,
-                    }
                 end
             end
+            return true
         end
-        return true
+
+        local ok_walk, walk_err = walk(norm_path, "")
+        if not ok_walk then
+            return nil, walk_err
+        end
     end
 
-    local ok_walk, walk_err = walk(norm_path, "")
-    if not ok_walk then
-        return nil, walk_err
-    end
-
-    local folder_name = select(2, Vault.splitParentAndName(norm_path))
-    local folder_id = crypto.uuid4()
-    local entry_dir = self.vault_dir .. "/" .. folder_id
+    local entry_id = crypto.uuid4()
+    local entry_dir = self.vault_dir .. "/" .. entry_id
     local blobs_dir = entry_dir .. "/" .. BLOBS_DIRNAME
 
     local ok_mk, mk_err = util.makePath(blobs_dir)
@@ -393,7 +443,8 @@ function Vault:startHide(folder_path)
 
     local job = newJob{
         kind = "hide",
-        name = folder_name,
+        entry_type = is_file and "file" or "folder",
+        name = entry_name,
         files = files,
         bytes_total = bytes_total,
     }
@@ -417,8 +468,9 @@ function Vault:startHide(folder_path)
     function job.finalize(self_job)
         local manifest = {
             version = 2,
-            id = folder_id,
-            name = folder_name,
+            entry_type = is_file and "file" or "folder",
+            id = entry_id,
+            name = entry_name,
             original_path = norm_path,
             hidden_at = os.time(),
             file_count = #out_files,
@@ -433,10 +485,16 @@ function Vault:startHide(folder_path)
             return false, man_err
         end
         self_job.result = manifest
-        local ok_del, del_err = vault:purgeDir(norm_path)
+        local ok_del, del_err
+        if is_file then
+            ok_del, del_err = os.remove(norm_path)
+        else
+            ok_del, del_err = vault:purgeDir(norm_path)
+        end
         if not ok_del then
-            logger.err("hidefolders: encrypted safely, but failed to delete original folder:", norm_path, del_err)
-            self_job.warning = "Folder encrypted into vault, but could not remove original folder: " .. tostring(del_err)
+            local label = is_file and "file" or "folder"
+            logger.err("hidefolders: encrypted safely, but failed to delete original " .. label .. ":", norm_path, del_err)
+            self_job.warning = "Encrypted into vault, but could not remove original " .. label .. ": " .. tostring(del_err)
         end
         return true
     end
@@ -458,6 +516,14 @@ function Vault:hideFolder(folder_path)
         return nil, run_err
     end
     return job.result, job.warning
+end
+
+function Vault:hideFile(file_path)
+    local norm_path = Vault.normalizePath(file_path)
+    if lfs.symlinkattributes(norm_path, "mode") ~= "file" then
+        return nil, "Selected path is not a valid file"
+    end
+    return self:hideFolder(norm_path)
 end
 
 function Vault:listHiddenFolders()
@@ -494,6 +560,7 @@ function Vault:startRestore(folder_id, target_path_override)
         return nil, read_err
     end
 
+    local is_file = manifest.entry_type == "file"
     local dest_root = Vault.normalizePath(target_path_override or manifest.original_path)
     if dest_root == "" or dest_root == "/" then
         return nil, "Invalid restore destination path"
@@ -506,29 +573,44 @@ function Vault:startRestore(folder_id, target_path_override)
         return nil, "TARGET_EXISTS", dest_root
     end
 
-    local ok_root, root_err = util.makePath(dest_root)
-    if not ok_root then
-        return nil, "Cannot create restore folder: " .. tostring(root_err)
-    end
-
-    local dirs = manifest.dirs or {}
-    for _i, rel_dir in ipairs(dirs) do
-        if type(rel_dir) ~= "string" or rel_dir:find("..", 1, true) then
-            self:purgeDir(dest_root)
-            return nil, "Invalid directory path in manifest"
-        end
-        local ok_d, d_err = util.makePath(dest_root .. "/" .. rel_dir)
-        if not ok_d then
-            self:purgeDir(dest_root)
-            return nil, "Cannot recreate subfolder " .. rel_dir .. ": " .. tostring(d_err)
-        end
-    end
-
     local files = manifest.files or {}
+    if is_file then
+        if #files ~= 1 then
+            return nil, "Corrupted file entry in manifest"
+        end
+        local parent_dir = Vault.splitParentAndName(dest_root)
+        if lfs.attributes(parent_dir, "mode") ~= "directory" then
+            local ok_p, p_err = util.makePath(parent_dir)
+            if not ok_p then
+                return nil, "Cannot create restore parent folder: " .. tostring(p_err)
+            end
+        end
+    else
+        local ok_root, root_err = util.makePath(dest_root)
+        if not ok_root then
+            return nil, "Cannot create restore folder: " .. tostring(root_err)
+        end
+
+        local dirs = manifest.dirs or {}
+        for _i, rel_dir in ipairs(dirs) do
+            if type(rel_dir) ~= "string" or rel_dir:find("..", 1, true) then
+                self:purgeDir(dest_root)
+                return nil, "Invalid directory path in manifest"
+            end
+            local ok_d, d_err = util.makePath(dest_root .. "/" .. rel_dir)
+            if not ok_d then
+                self:purgeDir(dest_root)
+                return nil, "Cannot recreate subfolder " .. rel_dir .. ": " .. tostring(d_err)
+            end
+        end
+    end
+
     local bytes_total = 0
     for _i, entry in ipairs(files) do
         if type(entry.rel_path) ~= "string" or entry.rel_path:find("..", 1, true) or not isValidFolderId(entry.blob_id) then
-            self:purgeDir(dest_root)
+            if not is_file then
+                self:purgeDir(dest_root)
+            end
             return nil, "Corrupted file entry in manifest"
         end
         bytes_total = bytes_total + (tonumber(entry.size) or 0)
@@ -540,6 +622,7 @@ function Vault:startRestore(folder_id, target_path_override)
 
     local job = newJob{
         kind = "restore",
+        entry_type = is_file and "file" or "folder",
         name = manifest.name or folder_id,
         manifest = manifest,
         files = files,
@@ -547,7 +630,7 @@ function Vault:startRestore(folder_id, target_path_override)
     }
 
     function job.openFile(_self, entry)
-        local dst_path = dest_root .. "/" .. entry.rel_path
+        local dst_path = is_file and dest_root or (dest_root .. "/" .. entry.rel_path)
         local parent_dir = Vault.splitParentAndName(dst_path)
         if lfs.attributes(parent_dir, "mode") ~= "directory" then
             local ok_p, p_err = util.makePath(parent_dir)
@@ -564,14 +647,18 @@ function Vault:startRestore(folder_id, target_path_override)
         vault:cleanupFolderPreviews(folder_id)
         local ok_del, del_err = vault:purgeDir(entry_dir)
         if not ok_del then
-            logger.warn("hidefolders: restored folder, but failed to clean vault entry:", entry_dir, del_err)
+            logger.warn("hidefolders: restored entry, but failed to clean vault entry:", entry_dir, del_err)
         end
         self_job.result = dest_root
         return true
     end
 
     function job.cleanup(_self)
-        vault:purgeDir(dest_root)
+        if is_file then
+            os.remove(dest_root)
+        else
+            vault:purgeDir(dest_root)
+        end
     end
 
     return job

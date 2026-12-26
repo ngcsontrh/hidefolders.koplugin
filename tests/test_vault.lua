@@ -260,6 +260,127 @@ local ok_all, err_all = pcall(function()
         assert(readFile(src .. "/sample.txt") == "Restore preview cleanup test", "Restored content mismatch")
         fs.purgeDir(src)
     end)
+
+    check("hideFile encrypts a single file, removes original, previews, detects conflict, and restores", function()
+        local file_dir = fs.base .. "/books/single_files"
+        fs.makePath(file_dir)
+        local file_path = file_dir .. "/private_book.epub"
+        local payload = string.rep("SECRET EPUB DATA ", 500)
+        writeFile(file_path, payload)
+
+        -- hideFile rejects directories
+        local bad_m, bad_err = vault:hideFile(file_dir)
+        assert(bad_m == nil and bad_err, "hideFile must reject directories")
+
+        -- Incremental hide + cancel keeps original file intact
+        local cjob, cerr = vault:startHide(file_path)
+        assert(cjob and cjob.entry_type == "file", "startHide on file failed: " .. tostring(cerr))
+        local cdone = cjob:step(0)
+        assert(cdone == false or cdone == true)
+        if not cdone then
+            cjob:cancel()
+            assert(readFile(file_path) == payload, "Cancel must leave original file intact")
+            assert(#vault:listHiddenFolders() == 0, "Cancel must remove partial vault entry")
+        else
+            assert(vault:restoreFolder(cjob.result.id) == file_path)
+        end
+
+        -- Full hideFile
+        local fm, herr = vault:hideFile(file_path)
+        assert(fm and not herr, "hideFile failed: " .. tostring(herr))
+        assert(fm.entry_type == "file", "Expected entry_type == 'file'")
+        assert(fm.name == "private_book.epub", "Expected original filename in manifest")
+        assert(fm.file_count == 1 and fm.dir_count == 0, "Expected 1 file, 0 dirs")
+        assert(fs.attr(file_path, "mode") == nil, "Original file should be removed")
+
+        -- Preview extraction works on hidden file
+        local preview_path, perr = vault:extractFileForPreview(fm.id, fm.files[1])
+        assert(preview_path and not perr, "Preview of hidden file failed: " .. tostring(perr))
+        assert(preview_path:match("/private_book%.epub$"), "Preview filename mismatch: " .. tostring(preview_path))
+        assert(readFile(preview_path) == payload, "Preview content mismatch")
+
+        -- TARGET_EXISTS conflict on original path
+        writeFile(file_path, "EXISTING")
+        local r_conf, r_code, r_target = vault:restoreFolder(fm.id)
+        assert(r_conf == nil and r_code == "TARGET_EXISTS" and r_target == file_path, "Expected TARGET_EXISTS")
+
+        -- Reject restoring into vault
+        local r_vault, v_err = vault:restoreFolder(fm.id, vault.vault_dir .. "/private_book.epub")
+        assert(r_vault == nil and tostring(v_err):find("vault"), "Restoring file into vault must be rejected")
+
+        -- Restore to alternate path (also creates missing parent dir)
+        local alt_file = fs.base .. "/restored_files/nested/private_book.epub"
+        local restored_path, r_man = vault:restoreFolder(fm.id, alt_file)
+        assert(restored_path == alt_file, "Restore path mismatch")
+        assert(r_man.entry_type == "file", "Restored manifest type mismatch")
+        assert(readFile(alt_file) == payload, "Restored file content mismatch")
+        assert(fs.attr(preview_path, "mode") == nil, "Restore must clean up preview")
+        assert(readFile(file_path) == "EXISTING", "Existing file at original path must remain untouched")
+        assert(#vault:listHiddenFolders() == 0, "Vault should be empty after restore")
+
+        -- Hide again and restore to original location
+        os.remove(file_path)
+        local fm2 = assert(vault:hideFile(alt_file))
+        local restored_orig = assert(vault:restoreFolder(fm2.id, file_path))
+        assert(restored_orig == file_path)
+        assert(readFile(file_path) == payload)
+
+        -- Hide again and delete permanently
+        local fm3 = assert(vault:hideFile(file_path))
+        assert(#vault:listHiddenFolders() == 1)
+        assert(vault:deleteHiddenFolder(fm3.id))
+        assert(#vault:listHiddenFolders() == 0)
+        assert(fs.attr(file_path, "mode") == nil)
+
+        fs.purgeDir(file_dir)
+        fs.purgeDir(fs.base .. "/restored_files")
+    end)
+
+    check("startRestore cancel on file removes partial copy and keeps vault entry", function()
+        local file_dir = fs.base .. "/books/cancel_file_restore"
+        fs.makePath(file_dir)
+        local file_path = file_dir .. "/big.bin"
+        writeFile(file_path, string.rep("B", 200000))
+
+        local fm = assert(vault:hideFile(file_path))
+        local rjob = assert(vault:startRestore(fm.id))
+        local done = rjob:step(0)
+        assert(done == false, "Expected restore job to need multiple steps")
+        rjob:cancel()
+        assert(fs.attr(file_path, "mode") == nil, "Cancel must remove partial restored file")
+        assert(fs.attr(file_dir, "mode") == "directory", "Cancel must NOT delete existing parent directory")
+        assert(#vault:listHiddenFolders() == 1, "Cancel must keep vault entry")
+        assert(vault:deleteHiddenFolder(fm.id))
+        fs.purgeDir(file_dir)
+    end)
+
+    check("migrateManifests assigns entry_type = 'folder' to legacy manifests and is idempotent", function()
+        local legacy_src = fs.base .. "/books/legacy_folder"
+        local file_src = fs.base .. "/books/modern_file.txt"
+        fs.makePath(legacy_src)
+        writeFile(legacy_src .. "/a.txt", "legacy")
+        writeFile(file_src, "modern")
+
+        local lm = assert(vault:hideFolder(legacy_src))
+        local fm = assert(vault:hideFile(file_src))
+
+        -- Simulate a pre-file-support manifest without entry_type
+        lm.entry_type = nil
+        assert(vault:writeManifest(vault.vault_dir .. "/" .. lm.id, lm))
+        assert(assert(vault:readManifest(lm.id)).entry_type == nil, "Setup failed: expected nil entry_type")
+
+        local migrated, failed, err = vault:migrateManifests()
+        assert(not err and failed == 0 and migrated == 1, "Expected 1 migrated, 0 failed")
+        assert(assert(vault:readManifest(lm.id)).entry_type == "folder", "Legacy manifest should be marked 'folder'")
+        assert(assert(vault:readManifest(fm.id)).entry_type == "file", "File manifest must remain 'file'")
+
+        -- Re-running migration does nothing
+        local migrated2, failed2 = vault:migrateManifests()
+        assert(migrated2 == 0 and failed2 == 0, "Expected idempotent migration")
+
+        assert(vault:deleteHiddenFolder(lm.id))
+        assert(vault:deleteHiddenFolder(fm.id))
+    end)
 end)
 
 fs.cleanup()

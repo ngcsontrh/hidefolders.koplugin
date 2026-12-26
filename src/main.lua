@@ -26,6 +26,7 @@ local Screen = Device.screen
 local STEP_BUDGET = 0.3
 local STEP_DELAY = 0.05
 local PROGRESS_INTERVAL = 2
+local VAULT_SCHEMA_VERSION = 3
 
 local function showInfo(text, timeout)
     UIManager:show(InfoMessage:new{ text = text, timeout = timeout })
@@ -84,6 +85,7 @@ function HideFolders:init()
     self.settings_path = DataStorage:getSettingsDir() .. "/hidefolders.lua"
     self.settings = LuaSettings:open(self.settings_path)
     self.vault = Vault:new()
+    self:migrateVaultIfNeeded()
     self.hidden_menu = nil
     self.hidden_contents_menu = nil
     self.active_job = nil
@@ -105,19 +107,19 @@ function HideFolders:init()
 
     if self.ui and type(self.ui.addFileDialogButtons) == "function" then
         self.ui:addFileDialogButtons("hidefolders_hide", function(file, is_file)
-            if is_file or not file or self.vault:isProtectedPath(file) then
+            if not file or self.vault:isProtectedPath(file) then
                 return nil
             end
             return {
                 {
-                    text = _("Hide folder"),
+                    text = is_file and _("Hide file") or _("Hide folder"),
                     callback = function()
                         local chooser = self:getFileChooser()
                         local file_dialog = (chooser and chooser.file_dialog) or self.ui.file_dialog
                         if file_dialog then
                             UIManager:close(file_dialog)
                         end
-                        self:confirmHideFolder(file)
+                        self:confirmHideItem(file, is_file)
                     end,
                 },
             }
@@ -131,6 +133,28 @@ end
 
 function HideFolders:onFlushSettings()
     if self.settings then
+        self.settings:flush()
+    end
+end
+
+function HideFolders:migrateVaultIfNeeded()
+    if not self.settings or not self.vault then
+        return
+    end
+    local current = tonumber(self.settings:readSetting("vault_schema_version")) or 0
+    if current >= VAULT_SCHEMA_VERSION then
+        return
+    end
+    local migrated, failed, err = self.vault:migrateManifests()
+    if err then
+        logger.warn("hidefolders: vault migration skipped:", err)
+        return
+    end
+    if migrated > 0 then
+        logger.info("hidefolders: migrated legacy vault manifests:", migrated)
+    end
+    if failed == 0 then
+        self.settings:saveSetting("vault_schema_version", VAULT_SCHEMA_VERSION)
         self.settings:flush()
     end
 end
@@ -483,6 +507,12 @@ function HideFolders:addToMainMenu(menu_items)
                 end,
             },
             {
+                text = _("Hide a file..."),
+                callback = function()
+                    self:openFilePicker()
+                end,
+            },
+            {
                 text = _("PIN lock"),
                 sub_item_table_func = function()
                     return self:buildPinSubMenu()
@@ -545,30 +575,63 @@ function HideFolders:openFolderPicker()
         show_files = false,
         path = initial_path,
         onConfirm = function(path)
-            self:confirmHideFolder(path)
+            self:confirmHideItem(path, false)
+        end,
+    })
+end
+
+function HideFolders:openFilePicker()
+    local chooser = self:getFileChooser()
+    local initial_path = (chooser and chooser.path) or DataStorage:getDataDir()
+    UIManager:show(PathChooser:new{
+        title = _("Select file to hide"),
+        select_directory = false,
+        select_file = true,
+        show_files = true,
+        show_unsupported = true,
+        path = initial_path,
+        onConfirm = function(path)
+            self:confirmHideItem(path, true)
+        end,
+    })
+end
+
+function HideFolders:confirmHideItem(target_path, is_file)
+    local norm = Vault.normalizePath(target_path)
+    if is_file == nil then
+        is_file = lfs.symlinkattributes(norm, "mode") == "file"
+    end
+    if self.vault:isProtectedPath(norm) then
+        showInfo(is_file and _("This file is protected and cannot be hidden.") or _("This folder is protected and cannot be hidden."))
+        return
+    end
+
+    local item_name = select(2, Vault.splitParentAndName(norm))
+    local text
+    if is_file then
+        text = T(
+            _("Hide file \"%1\"?\n\nIt will be scrambled and renamed to UUIDv4 so it cannot be opened directly.\n\nPath: %2"),
+            item_name,
+            norm
+        )
+    else
+        text = T(
+            _("Hide folder \"%1\"?\n\nAll files inside will be scrambled and renamed to UUIDv4 so they cannot be opened directly.\n\nPath: %2"),
+            item_name,
+            norm
+        )
+    end
+    UIManager:show(ConfirmBox:new{
+        text = text,
+        ok_text = _("Hide"),
+        ok_callback = function()
+            self:startHideJob(norm, is_file)
         end,
     })
 end
 
 function HideFolders:confirmHideFolder(folder_path)
-    local norm = Vault.normalizePath(folder_path)
-    if self.vault:isProtectedPath(norm) then
-        showInfo(_("This folder is protected and cannot be hidden."))
-        return
-    end
-
-    local folder_name = select(2, Vault.splitParentAndName(norm))
-    UIManager:show(ConfirmBox:new{
-        text = T(
-            _("Hide folder \"%1\"?\n\nAll files inside will be scrambled and renamed to UUIDv4 so they cannot be opened directly.\n\nPath: %2"),
-            folder_name,
-            norm
-        ),
-        ok_text = _("Hide"),
-        ok_callback = function()
-            self:startHideJob(norm)
-        end,
-    })
+    self:confirmHideItem(folder_path, false)
 end
 
 function HideFolders:isBusy()
@@ -697,34 +760,58 @@ function HideFolders:runJob(job, opts)
     UIManager:scheduleIn(STEP_DELAY, step_fn)
 end
 
-function HideFolders:startHideJob(norm)
+function HideFolders:startHideJob(norm, is_file)
     if self:isBusy() then
         return
     end
     local job, start_err = self.vault:startHide(norm)
     if not job then
-        showInfo(T(_("Failed to hide folder:\n%1"), tostring(start_err)))
+        showInfo(T(is_file and _("Failed to hide file:\n%1") or _("Failed to hide folder:\n%1"), tostring(start_err)))
         return
     end
+    local job_is_file = job.entry_type == "file"
     self:runJob(job, {
         action_text = T(_("Hiding \"%1\"..."), job.name),
-        stop_text = _("Stop hiding?\n\nThe folder will be left unchanged."),
+        stop_text = job_is_file
+            and _("Stop hiding?\n\nThe file will be left unchanged.")
+            or _("Stop hiding?\n\nThe folder will be left unchanged."),
         on_cancel = function()
-            showInfo(_("Hiding cancelled. The folder was not changed."), 3)
+            showInfo(
+                job_is_file
+                    and _("Hiding cancelled. The file was not changed.")
+                    or _("Hiding cancelled. The folder was not changed."),
+                3
+            )
         end,
         on_error = function(err)
             self:refreshFileManager()
-            showInfo(T(_("Failed to hide folder:\n%1"), tostring(err)))
+            showInfo(T(job_is_file and _("Failed to hide file:\n%1") or _("Failed to hide folder:\n%1"), tostring(err)))
         end,
         on_done = function(done_job)
             local manifest = done_job.result
             self:refreshFileManager()
             if done_job.warning then
+                if job_is_file then
+                    showInfo(T(
+                        _("File encrypted (%1), with warning:\n%2"),
+                        formatSize(manifest.total_size),
+                        tostring(done_job.warning)
+                    ))
+                else
+                    showInfo(T(
+                        _("Folder encrypted (%1 files, %2), with warning:\n%3"),
+                        manifest.file_count,
+                        formatSize(manifest.total_size),
+                        tostring(done_job.warning)
+                    ))
+                end
+                return
+            end
+            if job_is_file then
                 showInfo(T(
-                    _("Folder encrypted (%1 files, %2), with warning:\n%3"),
-                    manifest.file_count,
-                    formatSize(manifest.total_size),
-                    tostring(done_job.warning)
+                    _("Hidden \"%1\".\nSize: %2"),
+                    manifest.name,
+                    formatSize(manifest.total_size)
                 ))
                 return
             end
@@ -777,21 +864,43 @@ function HideFolders:buildHiddenFolderItems()
 
     local items = {}
     for _i, entry in ipairs(folders) do
-        items[#items + 1] = {
-            text = T(
-                _("%1  (%2 files, %3)"),
-                entry.name or entry.id,
-                entry.file_count or 0,
-                formatSize(entry.total_size or 0)
-            ),
-            mandatory = formatTimestamp(entry.hidden_at),
-            callback = function()
-                self:showHiddenFolderContentsMenu(entry, "")
-            end,
-            hold_callback = function()
-                self:showFolderActionsDialog(entry)
-            end,
-        }
+        if entry.entry_type == "file" then
+            local file_entry = entry.files and entry.files[1]
+            items[#items + 1] = {
+                text = T(
+                    _("%1  (file, %2)"),
+                    entry.name or entry.id,
+                    formatSize(entry.total_size or 0)
+                ),
+                mandatory = formatTimestamp(entry.hidden_at),
+                callback = function()
+                    if file_entry then
+                        self:openHiddenFile(entry, file_entry)
+                    else
+                        showInfo(_("Hidden file entry is corrupted."))
+                    end
+                end,
+                hold_callback = function()
+                    self:showFolderActionsDialog(entry)
+                end,
+            }
+        else
+            items[#items + 1] = {
+                text = T(
+                    _("%1  (%2 files, %3)"),
+                    entry.name or entry.id,
+                    entry.file_count or 0,
+                    formatSize(entry.total_size or 0)
+                ),
+                mandatory = formatTimestamp(entry.hidden_at),
+                callback = function()
+                    self:showHiddenFolderContentsMenu(entry, "")
+                end,
+                hold_callback = function()
+                    self:showFolderActionsDialog(entry)
+                end,
+            }
+        end
     end
     return items, nil
 end
@@ -807,7 +916,7 @@ function HideFolders:refreshHiddenFoldersMenu()
     end
     self.hidden_menu:switchItemTable(T(_("Hidden Folders (%1)"), #items), items)
     if #items == 0 then
-        showInfo(_("No hidden folders."), 2)
+        showInfo(_("No hidden items."), 2)
     end
 end
 
@@ -818,14 +927,14 @@ function HideFolders:showHiddenFoldersMenu()
         return
     end
     if #items == 0 then
-        showInfo(_("No hidden folders."))
+        showInfo(_("No hidden items."))
         return
     end
 
     local menu
     menu = Menu:new{
         title = T(_("Hidden Folders (%1)"), #items),
-        subtitle = _("Tap to browse · Hold to restore or delete"),
+        subtitle = _("Tap to open or browse · Hold to restore or delete"),
         item_table = items,
         is_borderless = true,
         is_popout = false,
@@ -1024,9 +1133,47 @@ function HideFolders:openHiddenFile(entry, file_entry)
     })
 end
 
+local function buildConflictPath(existing, is_file)
+    local stamp = "_restored_" .. os.date("%Y%m%d_%H%M%S")
+    if is_file then
+        local parent, name = Vault.splitParentAndName(existing)
+        local stem, ext = name:match("^(.+)(%.[^./]+)$")
+        local new_name = stem and (stem .. stamp .. ext) or (name .. stamp)
+        if parent == "/" then
+            return "/" .. new_name
+        end
+        return parent .. "/" .. new_name
+    end
+    return existing .. stamp
+end
+
 function HideFolders:showFolderActionsDialog(entry)
+    local is_file = entry.entry_type == "file"
     local dialog
-    dialog = ButtonDialog:new{
+    local title
+    local buttons = {}
+    if is_file then
+        title = T(
+            _("File: %1\nOriginal path: %2\nSize: %3\nHidden at: %4\nVault UUID: %5"),
+            entry.name or "",
+            entry.original_path or "",
+            formatSize(entry.total_size or 0),
+            formatTimestamp(entry.hidden_at),
+            entry.id or ""
+        )
+        local file_entry = entry.files and entry.files[1]
+        if file_entry then
+            buttons[#buttons + 1] = {
+                {
+                    text = _("Open"),
+                    callback = function()
+                        UIManager:close(dialog)
+                        self:openHiddenFile(entry, file_entry)
+                    end,
+                },
+            }
+        end
+    else
         title = T(
             _("Folder: %1\nOriginal path: %2\nFiles: %3 (%4)\nHidden at: %5\nVault UUID: %6"),
             entry.name or "",
@@ -1035,52 +1182,57 @@ function HideFolders:showFolderActionsDialog(entry)
             formatSize(entry.total_size or 0),
             formatTimestamp(entry.hidden_at),
             entry.id or ""
-        ),
-        buttons = {
-            {
-                {
-                    text = _("Restore folder"),
-                    callback = function()
-                        UIManager:close(dialog)
-                        self:confirmRestoreFolder(entry)
-                    end,
-                },
-            },
-            {
-                {
-                    text = _("Delete permanently"),
-                    callback = function()
-                        UIManager:close(dialog)
-                        self:confirmDeleteHiddenFolder(entry)
-                    end,
-                },
-            },
-            {
-                {
-                    text = _("Cancel"),
-                    callback = function()
-                        UIManager:close(dialog)
-                    end,
-                },
-            },
+        )
+    end
+    buttons[#buttons + 1] = {
+        {
+            text = is_file and _("Restore file") or _("Restore folder"),
+            callback = function()
+                UIManager:close(dialog)
+                self:confirmRestoreFolder(entry)
+            end,
         },
+    }
+    buttons[#buttons + 1] = {
+        {
+            text = _("Delete permanently"),
+            callback = function()
+                UIManager:close(dialog)
+                self:confirmDeleteHiddenFolder(entry)
+            end,
+        },
+    }
+    buttons[#buttons + 1] = {
+        {
+            text = _("Cancel"),
+            callback = function()
+                UIManager:close(dialog)
+            end,
+        },
+    }
+    dialog = ButtonDialog:new{
+        title = title,
+        buttons = buttons,
     }
     UIManager:show(dialog)
 end
 
 function HideFolders:showRestoreConflictDialog(entry, existing)
-    local alt_path = existing .. "_restored_" .. os.date("%Y%m%d_%H%M%S")
+    local is_file = entry.entry_type == "file"
+    local alt_path = buildConflictPath(existing, is_file)
     local dialog
     dialog = ButtonDialog:new{
         title = T(
-            _("The destination already exists:\n%1\n\nRestore to a new folder instead?\n%2"),
+            is_file
+                and _("The destination already exists:\n%1\n\nRestore to a new file instead?\n%2")
+                or _("The destination already exists:\n%1\n\nRestore to a new folder instead?\n%2"),
             existing,
             alt_path
         ),
         buttons = {
             {
                 {
-                    text = _("Restore to new folder"),
+                    text = is_file and _("Restore to new file") or _("Restore to new folder"),
                     callback = function()
                         UIManager:close(dialog)
                         self:performRestore(entry, alt_path)
@@ -1113,26 +1265,34 @@ function HideFolders:performRestore(entry, target_override)
     if self:isBusy() then
         return
     end
+    local is_file = entry.entry_type == "file"
     local job, err, conflict_path = self.vault:startRestore(entry.id, target_override)
     if not job then
         if err == "TARGET_EXISTS" then
             self:showRestoreConflictDialog(entry, conflict_path or target_override or entry.original_path)
         else
-            showInfo(T(_("Failed to restore folder:\n%1"), tostring(err)))
+            showInfo(T(is_file and _("Failed to restore file:\n%1") or _("Failed to restore folder:\n%1"), tostring(err)))
         end
         return
     end
 
     self:runJob(job, {
         action_text = T(_("Restoring \"%1\"..."), entry.name or entry.id),
-        stop_text = _("Stop restoring?\n\nThe folder stays hidden; partially restored files are removed."),
+        stop_text = is_file
+            and _("Stop restoring?\n\nThe file stays hidden; any partial copy is removed.")
+            or _("Stop restoring?\n\nThe folder stays hidden; partially restored files are removed."),
         on_cancel = function()
             self:refreshFileManager()
-            showInfo(_("Restore cancelled. The folder is still hidden."), 3)
+            showInfo(
+                is_file
+                    and _("Restore cancelled. The file is still hidden.")
+                    or _("Restore cancelled. The folder is still hidden."),
+                3
+            )
         end,
         on_error = function(run_err)
             self:refreshFileManager()
-            showInfo(T(_("Failed to restore folder:\n%1"), tostring(run_err)))
+            showInfo(T(is_file and _("Failed to restore file:\n%1") or _("Failed to restore folder:\n%1"), tostring(run_err)))
         end,
         on_done = function(done_job)
             self:refreshFileManager()
@@ -1146,7 +1306,7 @@ function HideFolders:performRestore(entry, target_override)
     })
 end
 
--- Returns the restore destination when restoring into parent_dir: <parent_dir>/<folder name>.
+-- Returns the restore destination when restoring into parent_dir: <parent_dir>/<name>.
 function HideFolders:buildRestoreTarget(entry, parent_dir)
     local parent = Vault.normalizePath(parent_dir)
     if parent == "" then
@@ -1180,6 +1340,7 @@ function HideFolders:getRestorePickerStartPath(entry)
 end
 
 function HideFolders:chooseRestoreLocation(entry)
+    local is_file = entry.entry_type == "file"
     UIManager:show(PathChooser:new{
         title = _("Select folder to restore into"),
         select_directory = true,
@@ -1198,7 +1359,9 @@ function HideFolders:chooseRestoreLocation(entry)
             end
             UIManager:show(ConfirmBox:new{
                 text = T(
-                    _("Restore folder \"%1\" to:\n%2\n\nAll files will be decrypted and verified."),
+                    is_file
+                        and _("Restore file \"%1\" to:\n%2\n\nThe file will be decrypted and verified.")
+                        or _("Restore folder \"%1\" to:\n%2\n\nAll files will be decrypted and verified."),
                     entry.name or entry.id,
                     target
                 ),
@@ -1212,10 +1375,13 @@ function HideFolders:chooseRestoreLocation(entry)
 end
 
 function HideFolders:confirmRestoreFolder(entry)
+    local is_file = entry.entry_type == "file"
     local dialog
     dialog = ButtonDialog:new{
         title = T(
-            _("Restore folder \"%1\"\n\nOriginal location:\n%2\n\nAll files will be decrypted and verified."),
+            is_file
+                and _("Restore file \"%1\"\n\nOriginal location:\n%2\n\nThe file will be decrypted and verified.")
+                or _("Restore folder \"%1\"\n\nOriginal location:\n%2\n\nAll files will be decrypted and verified."),
             entry.name or entry.id,
             entry.original_path or ""
         ),
@@ -1252,13 +1418,24 @@ function HideFolders:confirmRestoreFolder(entry)
 end
 
 function HideFolders:confirmDeleteHiddenFolder(entry)
-    UIManager:show(ConfirmBox:new{
+    local is_file = entry.entry_type == "file"
+    local text
+    if is_file then
+        text = T(
+            _("Permanently delete hidden file \"%1\" (%2)?\n\nThis action CANNOT be undone."),
+            entry.name or entry.id,
+            formatSize(entry.total_size or 0)
+        )
+    else
         text = T(
             _("Permanently delete hidden folder \"%1\" (%2 files, %3)?\n\nThis action CANNOT be undone."),
             entry.name or entry.id,
             entry.file_count or 0,
             formatSize(entry.total_size or 0)
-        ),
+        )
+    end
+    UIManager:show(ConfirmBox:new{
+        text = text,
         ok_text = _("Delete"),
         ok_callback = function()
             if self:isBusy() then
@@ -1266,7 +1443,7 @@ function HideFolders:confirmDeleteHiddenFolder(entry)
             end
             local ok, err = self.vault:deleteHiddenFolder(entry.id)
             if not ok then
-                showInfo(T(_("Failed to delete hidden folder:\n%1"), tostring(err)))
+                showInfo(T(is_file and _("Failed to delete hidden file:\n%1") or _("Failed to delete hidden folder:\n%1"), tostring(err)))
                 return
             end
             self:refreshHiddenFoldersMenu()
