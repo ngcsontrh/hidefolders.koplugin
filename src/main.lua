@@ -284,7 +284,7 @@ function HideFolders:checkForUpdate(is_background)
             return
         end
 
-        local current = Updater.readInstalledVersion(self.plugin_path) or "1.3.0"
+        local current = Updater.readInstalledVersion(self.plugin_path) or "1.4.0"
         local comparison = Updater.compareVersions(current, release.tag)
         if comparison == nil then
             finishCheck()
