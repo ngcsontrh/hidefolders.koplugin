@@ -439,6 +439,31 @@ local ok_all, err_all = pcall(function()
         fs.purgeDir(rest_a)
         fs.purgeDir(rest_b)
     end)
+
+    check("Vault.sortEntries supports date, name, size, and folders_first options", function()
+        local function idsOf(list)
+            local out = {}
+            for i, e in ipairs(list) do out[i] = e.id end
+            return table.concat(out, ",")
+        end
+        local sample = function()
+            return {
+                { id = "1", name = "zebra", entry_type = "folder", hidden_at = 200, total_size = 50 },
+                { id = "2", name = "Alpha.epub", entry_type = "file", hidden_at = 300, total_size = 300 },
+                { id = "3", name = "beta", entry_type = "folder", hidden_at = 100, total_size = 200 },
+                { id = "4", name = "mid.txt", entry_type = "file", hidden_at = 250, total_size = 100 },
+            }
+        end
+
+        assert(idsOf(Vault.sortEntries(sample())) == "2,4,1,3", "default hidden_at_desc mismatch")
+        assert(idsOf(Vault.sortEntries(sample(), { sort_by = "hidden_at_asc" })) == "3,1,4,2", "hidden_at_asc mismatch")
+        assert(idsOf(Vault.sortEntries(sample(), { sort_by = "name_asc" })) == "2,3,4,1", "name_asc mismatch")
+        assert(idsOf(Vault.sortEntries(sample(), { sort_by = "name_desc" })) == "1,4,3,2", "name_desc mismatch")
+        assert(idsOf(Vault.sortEntries(sample(), { sort_by = "size_desc" })) == "2,3,4,1", "size_desc mismatch")
+        assert(idsOf(Vault.sortEntries(sample(), { sort_by = "size_asc" })) == "1,4,3,2", "size_asc mismatch")
+        assert(idsOf(Vault.sortEntries(sample(), { sort_by = "name_asc", folders_first = true })) == "3,1,2,4", "folders_first + name_asc mismatch")
+        assert(idsOf(Vault.sortEntries(sample(), { sort_by = "hidden_at_desc", folders_first = true })) == "1,3,2,4", "folders_first + hidden_at_desc mismatch")
+    end)
 end)
 
 fs.cleanup()

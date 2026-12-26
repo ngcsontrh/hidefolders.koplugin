@@ -487,6 +487,78 @@ function HideFolders:buildPinSubMenu()
     }
 end
 
+local VAULT_SORT_OPTIONS = {
+    { id = "hidden_at_desc", label = _("Newest hidden first") },
+    { id = "hidden_at_asc", label = _("Oldest hidden first") },
+    { id = "name_asc", label = _("Name (A–Z)") },
+    { id = "name_desc", label = _("Name (Z–A)") },
+    { id = "size_desc", label = _("Size (largest first)") },
+    { id = "size_asc", label = _("Size (smallest first)") },
+}
+
+function HideFolders:getVaultSortOptions()
+    local sort_by = (self.settings and self.settings:readSetting("vault_sort_by")) or "hidden_at_desc"
+    local valid = false
+    for _i, opt in ipairs(VAULT_SORT_OPTIONS) do
+        if opt.id == sort_by then
+            valid = true
+            break
+        end
+    end
+    if not valid then
+        sort_by = "hidden_at_desc"
+    end
+    return {
+        sort_by = sort_by,
+        folders_first = self.settings and self.settings:readSetting("vault_folders_first") == true,
+    }
+end
+
+function HideFolders:setVaultSortBy(sort_by)
+    self.settings:saveSetting("vault_sort_by", sort_by)
+    self.settings:flush()
+    if self.hidden_menu then
+        self:refreshHiddenFoldersMenu()
+    end
+end
+
+function HideFolders:toggleVaultFoldersFirst()
+    local current = self.settings:readSetting("vault_folders_first") == true
+    self.settings:saveSetting("vault_folders_first", not current)
+    self.settings:flush()
+    if self.hidden_menu then
+        self:refreshHiddenFoldersMenu()
+    end
+end
+
+function HideFolders:buildSortSubMenu()
+    local items = {}
+    for _i, opt in ipairs(VAULT_SORT_OPTIONS) do
+        local sort_id = opt.id
+        items[#items + 1] = {
+            text = opt.label,
+            radio = true,
+            checked_func = function()
+                return self:getVaultSortOptions().sort_by == sort_id
+            end,
+            callback = function()
+                self:setVaultSortBy(sort_id)
+            end,
+        }
+    end
+    items[#items].separator = true
+    items[#items + 1] = {
+        text = _("Folders first"),
+        checked_func = function()
+            return self:getVaultSortOptions().folders_first
+        end,
+        callback = function()
+            self:toggleVaultFoldersFirst()
+        end,
+    }
+    return items
+end
+
 function HideFolders:addToMainMenu(menu_items)
     menu_items.hide_folders = {
         text = _("Hide Folders"),
@@ -510,6 +582,12 @@ function HideFolders:addToMainMenu(menu_items)
                 text = _("Hide a file..."),
                 callback = function()
                     self:openFilePicker()
+                end,
+            },
+            {
+                text = _("Sort vault"),
+                sub_item_table_func = function()
+                    return self:buildSortSubMenu()
                 end,
             },
             {
@@ -857,7 +935,7 @@ local function invokeMenuHold(_menu, item)
 end
 
 function HideFolders:buildHiddenFolderItems()
-    local folders, list_err = self.vault:listHiddenFolders()
+    local folders, list_err = self.vault:listHiddenFolders(self:getVaultSortOptions())
     if list_err then
         return {}, list_err
     end

@@ -526,7 +526,83 @@ function Vault:hideFile(file_path)
     return self:hideFolder(norm_path)
 end
 
-function Vault:listHiddenFolders()
+function Vault.sortEntries(entries, sort_opts)
+    local opts = sort_opts or {}
+    local sort_by = opts.sort_by or "hidden_at_desc"
+    local folders_first = opts.folders_first == true
+
+    local function compareByNameAsc(a, b)
+        local la = (a.name or a.id or ""):lower()
+        local lb = (b.name or b.id or ""):lower()
+        if la ~= lb then
+            return la < lb
+        end
+        local na = a.name or a.id or ""
+        local nb = b.name or b.id or ""
+        if na ~= nb then
+            return na < nb
+        end
+        return (a.id or "") < (b.id or "")
+    end
+
+    table.sort(entries, function(a, b)
+        if folders_first then
+            local a_is_folder = a.entry_type ~= "file"
+            local b_is_folder = b.entry_type ~= "file"
+            if a_is_folder ~= b_is_folder then
+                return a_is_folder
+            end
+        end
+
+        if sort_by == "hidden_at_asc" then
+            local ta = a.hidden_at or 0
+            local tb = b.hidden_at or 0
+            if ta ~= tb then
+                return ta < tb
+            end
+            return compareByNameAsc(a, b)
+        elseif sort_by == "name_asc" then
+            return compareByNameAsc(a, b)
+        elseif sort_by == "name_desc" then
+            local la = (a.name or a.id or ""):lower()
+            local lb = (b.name or b.id or ""):lower()
+            if la ~= lb then
+                return la > lb
+            end
+            local na = a.name or a.id or ""
+            local nb = b.name or b.id or ""
+            if na ~= nb then
+                return na > nb
+            end
+            return (a.id or "") > (b.id or "")
+        elseif sort_by == "size_desc" then
+            local sa = tonumber(a.total_size) or 0
+            local sb = tonumber(b.total_size) or 0
+            if sa ~= sb then
+                return sa > sb
+            end
+            return compareByNameAsc(a, b)
+        elseif sort_by == "size_asc" then
+            local sa = tonumber(a.total_size) or 0
+            local sb = tonumber(b.total_size) or 0
+            if sa ~= sb then
+                return sa < sb
+            end
+            return compareByNameAsc(a, b)
+        else
+            local ta = a.hidden_at or 0
+            local tb = b.hidden_at or 0
+            if ta ~= tb then
+                return ta > tb
+            end
+            return compareByNameAsc(a, b)
+        end
+    end)
+
+    return entries
+end
+
+function Vault:listHiddenFolders(sort_opts)
     local ok_init, init_err = self:ensureInitialized()
     if not ok_init then
         return {}, init_err
@@ -547,11 +623,7 @@ function Vault:listHiddenFolders()
         end
     end
 
-    table.sort(results, function(a, b)
-        return (a.hidden_at or 0) > (b.hidden_at or 0)
-    end)
-
-    return results
+    return Vault.sortEntries(results, sort_opts)
 end
 
 function Vault:startRestore(folder_id, target_path_override)
